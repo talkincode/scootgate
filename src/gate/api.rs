@@ -26,6 +26,7 @@ use super::auth::AuthorizedKey;
 use super::egress::EgressClient;
 use super::mqtt::{UsageReporter, UsageSample};
 use super::routing::config::ProviderProtocol;
+use super::routing::snapshot::RoutingHandle;
 use super::routing::{RequiredCapabilities, RoutingTable, SelectError, Selection};
 use crate::io::IoStream;
 
@@ -110,10 +111,12 @@ fn route(method: &str, path: &str) -> Route {
     }
 }
 
-/// The provider API gateway: owns the routing table and the bounded relay
-/// parameters. One instance serves every API request.
+/// The provider API gateway: owns the routing handle and the bounded relay
+/// parameters. One instance serves every API request. Each request clones
+/// the current routing table `Arc` once and keeps it for its whole
+/// lifetime, so a snapshot swap never disturbs an in-flight request.
 pub struct ApiGateway {
-    table: Arc<RoutingTable>,
+    routing: Arc<RoutingHandle>,
     max_request_body_bytes: usize,
     response_head_timeout: Duration,
     stream_idle_timeout: Duration,
@@ -138,10 +141,10 @@ struct AttemptFailure {
 }
 
 impl ApiGateway {
-    pub fn new(config: &ApiConfig, table: Arc<RoutingTable>) -> anyhow::Result<Self> {
+    pub fn new(config: &ApiConfig, routing: Arc<RoutingHandle>) -> anyhow::Result<Self> {
         config.validate()?;
         Ok(ApiGateway {
-            table,
+            routing,
             max_request_body_bytes: config.max_request_body_bytes,
             response_head_timeout: Duration::from_millis(config.response_head_timeout_ms),
             stream_idle_timeout: Duration::from_millis(config.stream_idle_timeout_ms),
@@ -166,12 +169,23 @@ impl ApiGateway {
             key,
         } = request;
         let started = Instant::now();
+        // Fail-closed: in snapshot mode no request is served until routing
+        // data exists. The clone pins this request to one table for life.
+        let Some(table) = self.routing.current() else {
+            return respond_json(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                br#"{"status":"not_ready"}"#,
+            )
+            .await;
+        };
         let (method, path) = parse_request_line(head);
         let protocol = match route(method, path) {
             Route::ChatCompletions => ProviderProtocol::OpenaiCompatible,
             Route::Messages => ProviderProtocol::AnthropicMessages,
             Route::Models => {
-                return self.serve_models(&mut stream).await;
+                return self.serve_models(&mut stream, &table).await;
             }
             Route::MethodNotAllowed => {
                 return respond_json(
@@ -215,7 +229,7 @@ impl ApiGateway {
             provider: protocol.label(),
             path: path_string,
             request_body_bytes: body.len() as u64,
-            routing_version: self.table.version,
+            routing_version: table.version,
             started,
         };
 
@@ -251,10 +265,7 @@ impl ApiGateway {
         let mut attempted: Vec<String> = Vec::new();
         loop {
             let excluded: Vec<&str> = attempted.iter().map(String::as_str).collect();
-            let selection = match self
-                .table
-                .select(&public_model, protocol, required, &excluded)
-            {
+            let selection = match table.select(&public_model, protocol, required, &excluded) {
                 Ok(selection) => selection,
                 Err(SelectError::UnknownModel) => {
                     let message = format!("model `{public_model}` does not exist");
@@ -421,7 +432,7 @@ impl ApiGateway {
                     drop(selection); // release the inflight permit
 
                     let can_reselect = failure.definitely_not_sent
-                        && (attempted.len() as u32) < self.table.max_pre_send_attempts
+                        && (attempted.len() as u32) < table.max_pre_send_attempts
                         && tokio::time::Instant::now() < deadline;
                     if can_reselect {
                         continue;
@@ -606,9 +617,12 @@ impl ApiGateway {
 
     /// `GET /v1/models`: OpenAI-compatible listing of the public models this
     /// ScootGate serves. Real upstream names and backends are never exposed.
-    async fn serve_models(&self, stream: &mut Box<dyn IoStream>) -> io::Result<()> {
-        let data: Vec<serde_json::Value> = self
-            .table
+    async fn serve_models(
+        &self,
+        stream: &mut Box<dyn IoStream>,
+        table: &RoutingTable,
+    ) -> io::Result<()> {
+        let data: Vec<serde_json::Value> = table
             .openai_model_names()
             .into_iter()
             .map(|name| {
@@ -1011,7 +1025,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::net::TcpListener;
 
-    fn routing_table(upstream: &str) -> Arc<RoutingTable> {
+    fn routing_table(upstream: &str) -> Arc<RoutingHandle> {
         let env_key = format!("SCOOTGATE_API_UNIT_KEY_{}", std::process::id());
         std::env::set_var(&env_key, "sk-openai-unit");
         let credentials = HashMap::from([(
@@ -1046,9 +1060,15 @@ mod tests {
                 }],
             },
         )]);
-        Arc::new(
-            RoutingTable::compile(&credentials, &backends, &models, &RoutingConfig::default())
-                .expect("compile unit table"),
+        RoutingHandle::new_static(
+            RoutingTable::compile(
+                &credentials,
+                &backends,
+                &models,
+                &RoutingConfig::default(),
+                None,
+            )
+            .expect("compile unit table"),
         )
     }
 

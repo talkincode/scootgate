@@ -210,12 +210,11 @@ fn ensure_id(kind: &str, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Statically validates the routing data (draft §12.2). Does not read
-/// credential values.
-pub fn validate_routing_data(
+/// Validates the routing tuning knobs and local credential declarations —
+/// everything that must hold regardless of where backends/models come from.
+/// In snapshot mode this is all the local TOML can be checked for.
+pub fn validate_routing_params(
     credentials: &HashMap<String, CredentialConfig>,
-    backends: &HashMap<String, BackendConfig>,
-    models: &HashMap<String, ModelConfig>,
     routing: &RoutingConfig,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -256,6 +255,22 @@ pub fn validate_routing_data(
         cb.throttle_cooldown_secs <= 3_600,
         "ScootGate routing.circuit_breaker.throttle_cooldown_secs must be at most 3600"
     );
+    for (id, credential) in credentials {
+        ensure_id("credential", id)?;
+        credential.validate(id)?;
+    }
+    Ok(())
+}
+
+/// Statically validates the routing data (draft §12.2). Does not read
+/// credential values.
+pub fn validate_routing_data(
+    credentials: &HashMap<String, CredentialConfig>,
+    backends: &HashMap<String, BackendConfig>,
+    models: &HashMap<String, ModelConfig>,
+    routing: &RoutingConfig,
+) -> anyhow::Result<()> {
+    validate_routing_params(credentials, routing)?;
 
     anyhow::ensure!(
         !backends.is_empty(),
@@ -266,10 +281,6 @@ pub fn validate_routing_data(
         "ScootGate [models] must define at least one public model"
     );
 
-    for (id, credential) in credentials {
-        ensure_id("credential", id)?;
-        credential.validate(id)?;
-    }
     for (id, backend) in backends {
         ensure_id("backend", id)?;
         anyhow::ensure!(
@@ -316,7 +327,7 @@ pub fn validate_routing_data(
 
 /// Parsed upstream origin. `https` is required except for loopback hosts,
 /// which may use plain `http` for development and tests.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     pub tls: bool,
     pub host: String,

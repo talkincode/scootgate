@@ -71,6 +71,22 @@ cooldown_secs = 30
 half_open_max_requests = 1
 throttle_cooldown_secs = 10
 
+# Where routing data (backends + models) comes from. The default "static"
+# mode reads the [backends]/[models] tables below. In "snapshot" mode the
+# control plane serves versioned routing snapshots instead: local
+# [backends]/[models] are then forbidden, only [credentials] stays local,
+# and every snapshot is validated wholesale before an atomic swap — a bad
+# snapshot never displaces the last good table. If the control plane stays
+# unreachable past max_stale_secs the gate turns unready (for DNS removal)
+# while still serving the last good table.
+# [routing_source]
+# mode = "snapshot"
+# snapshot_url = "https://control-plane.example.com/v1/routing-snapshot"
+# token_env = "SCOOTGATE_ROUTING_TOKEN"
+# cache_path = "/var/lib/scootgate/routing-snapshot.json"
+# poll_interval_secs = 30
+# max_stale_secs = 300
+
 # Backend credentials. Values are never written in this file: each entry
 # names either an environment variable or a file path holding the secret.
 # Missing credentials fail startup.

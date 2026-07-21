@@ -1,6 +1,6 @@
 # ScootGate 分布式模型路由与后端负载均衡开发草案
 
-- 状态：Partially Implemented（阶段 0–3 已落地，阶段 4–5 待实施）
+- 状态：Partially Implemented（阶段 0–4 已落地，阶段 5 待实施）
 - 日期：2026-07-20（实施记录更新：2026-07-21）
 - 适用项目：ScootGate
 - 目标版本：首个支持分布式模型路由与内置负载均衡的版本
@@ -31,11 +31,20 @@
    failure_stage 等字段），仍走内存队列；磁盘 outbox 属阶段 5。
 9. **负载算法**：默认 `weighted_p2c`（EWMA 首字节 + 在途数），
    `weighted_random` 为可配置降级项。
-10. **暂缓项**（不在本次实现内，roadmap 已登记缺口）：snapshot 路由快照
-    模式、dns-controller、磁盘 outbox、`/metrics` 端点、用量 token 解析。
+10. **暂缓项**（不在本次实现内，roadmap 已登记缺口）：dns-controller、
+    磁盘 outbox、`/metrics` 端点、用量 token 解析。
+11. **阶段 4（snapshot 路由快照）已实施**（2026-07-21）：
+    `[routing_source] mode = "snapshot"` 时本地 `[backends]`/`[models]`
+    被禁止（严格互斥），路由数据由控制面版本化下发，schema=1、版本严格
+    单调、快照整体校验后原子替换，坏快照保留旧表；凭据仍只经本地
+    `[credentials]` 解析，控制面 token 经 `token_env` 提供；缓存文件
+    （0600）供重启热加载；MQTT `{prefix}/routing/notify` 仅触发受认证
+    重拉；状态继承按 backend 身份（id/protocol/origin/credential/容量）
+    不变时整体保留 EWMA、熔断与在途状态；控制面失联超过
+    `max_stale_secs` 转 unready 但旧表继续服务。
 
-验收证据：`tests/scootgate_integration.rs`（23 条进程级测试）与
-`src/gate/routing/` 单元测试；覆盖率 89%（行）。
+验收证据：`tests/scootgate_integration.rs`（25 条进程级测试）与
+`src/gate/routing/` 单元测试；覆盖率 ≥ 80% 门禁。
 
 ## 1. 背景
 

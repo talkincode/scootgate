@@ -26,6 +26,9 @@ const OPENAI_PROVIDER_KEY: &str = "gate-it-openai-provider-key";
 const ANTHROPIC_PROVIDER_KEY: &str = "gate-it-anthropic-provider-key";
 /// Environment variable the spawned gate resolves its OpenAI credential from.
 const OPENAI_KEY_ENV: &str = "SCOOTGATE_IT_OPENAI_KEY";
+/// Environment variable snapshot-mode gates resolve their routing control-plane
+/// token from (always injected; only snapshot-mode tests reference it).
+const ROUTING_TOKEN_ENV: &str = "SCOOTGATE_IT_ROUTING_TOKEN";
 
 struct GateProcess {
     child: Child,
@@ -764,6 +767,7 @@ fn spawn_gate_with(options: GateOptions) -> GateProcess {
         .stderr(Stdio::null())
         .env_remove("RUST_LOG")
         .env(OPENAI_KEY_ENV, OPENAI_PROVIDER_KEY)
+        .env(ROUTING_TOKEN_ENV, SERVICE_TOKEN)
         .spawn()
         .expect("spawn scootgate");
     let stdout = child.stdout.take().expect("capture scootgate stdout");
@@ -2248,4 +2252,145 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Versioned routing snapshots (roadmap: snapshot 路由快照模式).
+// ---------------------------------------------------------------------------
+
+/// One openai-compatible backend and one public model, as a control-plane
+/// routing snapshot document.
+fn routing_snapshot_json(version: u64, backend_addr: SocketAddr, credential_ref: &str) -> String {
+    format!(
+        r#"{{"schema":1,"version":{version},"backends":{{"cp-backend":{{"protocol":"openai_compatible","upstream":"http://{backend_addr}","credential_ref":"{credential_ref}"}}}},"models":{{"gpt-4o-mini":{{"protocol":"openai_compatible","targets":[{{"backend":"cp-backend","model":"gpt-4o-mini"}}]}}}}}}"#
+    )
+}
+
+/// Snapshot-mode routing block: no local `[backends]`/`[models]`, only the
+/// control-plane source and the credential store snapshots reference into.
+fn snapshot_mode_routing_toml(control_plane: SocketAddr, cache_path: &Path) -> String {
+    format!(
+        r#"[routing_source]
+mode = "snapshot"
+snapshot_url = "http://{control_plane}/routing-snapshot"
+token_env = "{ROUTING_TOKEN_ENV}"
+cache_path = "{cache_path}"
+poll_interval_secs = 1
+
+[credentials.main]
+env = "{OPENAI_KEY_ENV}"
+"#,
+        cache_path = cache_path.display(),
+    )
+}
+
+fn health_routing_version(gate: &GateProcess) -> Option<u64> {
+    let (status, body) = request(gate.health_addr, "/healthz")?;
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_str::<Value>(&body)
+        .ok()?
+        .get("routing_snapshot_version")
+        .and_then(Value::as_u64)
+}
+
+#[test]
+fn gate_boots_from_a_routing_snapshot_and_hot_swaps_to_newer_versions() {
+    let provider_a = spawn_provider(ProviderScript::Json {
+        body: r#"{"served_by":"a"}"#,
+    });
+    let provider_b = spawn_provider(ProviderScript::Json {
+        body: r#"{"served_by":"b"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let control_plane = spawn_control_plane(vec![
+        routing_snapshot_json(1, provider_a.addr, "main"),
+        routing_snapshot_json(2, provider_b.addr, "main"),
+    ]);
+    let cache_dir = create_workdir();
+    let gate = spawn_gate_with(GateOptions {
+        egress_addr: proxy.addr.to_string(),
+        routing_toml: Some(snapshot_mode_routing_toml(
+            control_plane,
+            &cache_dir.join("routing-cache.json"),
+        )),
+        ..GateOptions::default()
+    });
+    // Readiness itself is part of the contract: with no cache, the gate must
+    // stay unready until the first snapshot lands, then come up on it.
+    poll_until("gate becomes ready on the first snapshot", || {
+        matches!(request(gate.health_addr, "/readyz"), Some((200, _))).then_some(())
+    });
+
+    let (status, body) = post_chat(&gate, r#"{"model":"gpt-4o-mini","messages":[]}"#);
+    assert_eq!(status, 200, "snapshot-routed request failed: {body}");
+    assert!(
+        body.contains(r#""served_by":"a""#),
+        "version 1 must route to backend a, got {body}"
+    );
+
+    // The next poll picks up version 2 and swaps the table atomically.
+    poll_until("version 2 routes to backend b", || {
+        let (status, body) = post_chat(&gate, r#"{"model":"gpt-4o-mini","messages":[]}"#);
+        assert_eq!(status, 200, "requests must keep succeeding during the swap");
+        body.contains(r#""served_by":"b""#).then_some(())
+    });
+    assert_eq!(
+        health_routing_version(&gate),
+        Some(2),
+        "health must expose the active control-plane snapshot version"
+    );
+}
+
+#[test]
+fn gate_keeps_the_last_good_snapshot_when_the_control_plane_serves_garbage() {
+    let provider_a = spawn_provider(ProviderScript::Json {
+        body: r#"{"served_by":"a"}"#,
+    });
+    let provider_b = spawn_provider(ProviderScript::Json {
+        body: r#"{"served_by":"b"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    // Version 2 references a credential this gate does not hold: it must be
+    // rejected wholesale, leaving version 1 serving until version 3 lands.
+    let control_plane = spawn_control_plane(vec![
+        routing_snapshot_json(1, provider_a.addr, "main"),
+        routing_snapshot_json(2, provider_b.addr, "ghost"),
+        routing_snapshot_json(3, provider_b.addr, "main"),
+    ]);
+    let cache_dir = create_workdir();
+    let gate = spawn_gate_with(GateOptions {
+        egress_addr: proxy.addr.to_string(),
+        routing_toml: Some(snapshot_mode_routing_toml(
+            control_plane,
+            &cache_dir.join("routing-cache.json"),
+        )),
+        ..GateOptions::default()
+    });
+    poll_until("gate becomes ready on the first snapshot", || {
+        matches!(request(gate.health_addr, "/readyz"), Some((200, _))).then_some(())
+    });
+
+    let (status, body) = post_chat(&gate, r#"{"model":"gpt-4o-mini","messages":[]}"#);
+    assert_eq!(status, 200, "initial snapshot must serve: {body}");
+    assert!(body.contains(r#""served_by":"a""#), "got {body}");
+
+    // Drive polling through the bad version 2 to the recovery version 3. The
+    // gate must never activate version 2 and must never drop a request.
+    let mut saw_bad_version = false;
+    poll_until("recovery snapshot version 3 takes over", || {
+        let version = health_routing_version(&gate).expect("health snapshot");
+        saw_bad_version |= version == 2;
+        let (status, body) = post_chat(&gate, r#"{"model":"gpt-4o-mini","messages":[]}"#);
+        assert_eq!(
+            status, 200,
+            "a rejected snapshot must not interrupt service: {body}"
+        );
+        (version == 3 && body.contains(r#""served_by":"b""#)).then_some(())
+    });
+    assert!(
+        !saw_bad_version,
+        "the invalid snapshot version must never become active"
+    );
 }

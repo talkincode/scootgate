@@ -101,8 +101,15 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
   `gate_terminates_native_tls_at_the_api_listener`。
 - **凭据分离与 fail-fast 解析**：`[credentials]` 只引用 env 或文件，
   启动时缺失即拒绝启动；配置文件与日志中无凭据明文（`src/gate/routing/`）。
+- **snapshot 路由快照模式**：`[routing_source] mode = "snapshot"` 时路由
+  数据（backends/models）由控制面版本化下发，校验后原子替换、版本严格
+  单调、坏快照整体拒绝并保留旧表；本地缓存供重启热加载；MQTT
+  `{prefix}/routing/notify` 触发重拉；控制面失联超过 `max_stale_secs`
+  转 unready 但继续服务旧表；static/snapshot 严格互斥；证据：
+  `gate_boots_from_a_routing_snapshot_and_hot_swaps_to_newer_versions`、
+  `gate_keeps_the_last_good_snapshot_when_the_control_plane_serves_garbage`。
 
-尚不存在的能力（勿当现状）：snapshot 路由快照模式、dns-controller、
+尚不存在的能力（勿当现状）：dns-controller、
 磁盘 outbox、`/metrics` 端点、用量 token 解析——均属"方向与意图"。
 
 ## 非目标（铁律）
@@ -129,8 +136,8 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
   真实模型名，`/v1/models` 只暴露公共目录。服务于"稳定公共 API 面"。
 - **多后端负载与容量保护**：已达成——节点本地的加权选择、在途上限与
   故障隔离，不引入共享热状态。服务于"无共享热状态"与计费正确性边界。
-- **版本化路由快照**：路由数据与凭据分离已达成（static 模式）；
-  snapshot 模式（控制面下发、校验后原子替换、static/snapshot 互斥）待做。
+- **版本化路由快照**：已达成——路由数据与凭据分离（static 模式），
+  snapshot 模式下控制面下发、校验后原子替换、static/snapshot 互斥。
   服务于"坏配置整体拒绝"。
 - **用量事件 schema v2 与磁盘 outbox**：schema 2 已达成；磁盘 outbox
   （满盘丢新并告警）与 token 解析待做。仍为非权威观测通道。
@@ -180,6 +187,7 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 | 故障隔离（熔断／安全改选） | 高（计费副作用） | ✅ DefinitelyNotSent 改选成功 | ✅ PossiblySent 绝不重试→502；连续失败熔断→503 | ✅ 同鉴权行 | ✅ 冷却后单飞探活恢复 200 | `gate_reselects_once_when_the_first_backend_definitely_never_received_bytes`、`gate_never_retries_after_bytes_may_have_reached_a_provider`、`gate_opens_the_circuit_after_repeated_failures_and_recovers_after_cooldown` |
 | 上游凭据保护（401/403 停用、429 冷却） | 高（权限／计费） | ✅ 429 原样转发并转移流量 | ✅ 上游 401→客户端 502 且不重放凭据 | ✅ 同鉴权行 | ✅ 停用后 503 甩负载（fail-closed） | `gate_disables_a_backend_whose_credential_is_rejected_upstream`、`gate_relays_provider_429_and_cools_the_backend_down` |
 | 原生入口 TLS | 高 | ✅ TLS 客户端被服务 | ✅ 明文请求不被服务 | ✅ 同鉴权行（TLS 内仍需 key） | 不适用（无状态变更） | `gate_terminates_native_tls_at_the_api_listener` |
+| 版本化路由快照（snapshot 模式） | 高 | ✅ 无缓存冷启动→就绪→热切换新版本 | ✅ 非法快照（未知凭据引用）整体拒绝，服务不中断 | ✅ 同鉴权行（数据面仍需 key）；控制面拉取持 bearer token | ✅ 坏版本保留旧表，后续有效版本恢复 | `gate_boots_from_a_routing_snapshot_and_hot_swaps_to_newer_versions`、`gate_keeps_the_last_good_snapshot_when_the_control_plane_serves_garbage` |
 
 缺口最低期望：
 
@@ -193,7 +201,6 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 
 | 一级功能 | 风险级别 | 状态 | 验收面来源 |
 | --- | --- | --- | --- |
-| 版本化路由快照（snapshot 模式） | 高 | ❌ 缺口（待实现） | 草案 §18.2、§22.7–8 |
 | dns-controller 节点发现与摘除 | 高 | ❌ 缺口（待实现） | 草案 §18.4 |
 | 磁盘 outbox 与 token 解析 | 中 | ❌ 缺口（待实现） | 草案 §18.3、§22.12 |
 | `/metrics` 端点 | 低 | ❌ 缺口（待定） | 草案 §18.3 |

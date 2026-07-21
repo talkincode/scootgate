@@ -32,7 +32,9 @@ cargo run --release -- --config scootgate.toml
 健康接口位于 `[health].listen`：
 
 - `/healthz`：进程存活；
-- `/readyz`：已加载有效授权快照且服务可接流量。
+- `/readyz`：已加载有效授权快照且服务可接流量；snapshot 路由模式下还要求
+  持有路由表且控制面未失联超过 `max_stale_secs`（过期只转 unready，
+  旧表继续服务）。
 
 ## 配置模型
 
@@ -47,8 +49,13 @@ cargo run --release -- --config scootgate.toml
 - `[models.<公共模型名>]`：公共模型目录，每个模型带加权 targets
   （backend/model/weight 与能力标记）；
 - `[routing]`（可选）：负载算法（weighted_p2c/weighted_random）与熔断参数；
+- `[routing_source]`（可选）：路由数据来源。默认 `static`（读本地
+  `[backends]`/`[models]`）；`snapshot` 模式改由控制面版本化下发路由快照
+  （校验后原子替换、坏快照整体拒绝、版本严格单调、缓存供重启热加载），
+  此时本地 `[backends]`/`[models]` 必须为空，凭据仍只在本地
+  `[credentials]` 解析，控制面 token 经 `token_env` 环境变量提供；
 - `[api]`（可选）：请求体上限与响应超时；
-- `[mqtt]`：用量上报（schema 2）与授权通知通道。
+- `[mqtt]`：用量上报（schema 2）、授权通知与路由快照通知通道。
 
 额外私有 CA 可通过 `SCOOTGATE_EXTRA_CA_CERTS` 指定；其值是平台路径分隔符
 连接的 PEM 文件列表。不存在跳过证书校验的配置。
@@ -69,9 +76,9 @@ docker run --rm \
 - [项目画像与方向（roadmap）](./docs/roadmap.md)：目标状态、非目标铁律、
   方向意图与**验收矩阵**（业务能力覆盖矩阵的唯一事实来源）。
 - [分布式模型路由与后端负载均衡开发草案](./docs/model-routing-load-balancing-draft.md)：
-  目标架构、配置模型、负载算法、故障边界、实施阶段与验收标准。阶段 0–3
-  （新配置模型、入口 TLS、模型路由、负载均衡、熔断与安全改选）已落地；
-  snapshot 路由快照、dns-controller、磁盘 outbox 与 `/metrics` 仍为规划能力。
+  目标架构、配置模型、负载算法、故障边界、实施阶段与验收标准。阶段 0–4
+  （新配置模型、入口 TLS、模型路由、负载均衡、熔断与安全改选、snapshot
+  路由快照）已落地；dns-controller、磁盘 outbox 与 `/metrics` 仍为规划能力。
 
 ## 质量与验收
 

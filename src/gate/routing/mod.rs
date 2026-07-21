@@ -8,6 +8,7 @@
 pub mod balancer;
 pub mod circuit;
 pub mod config;
+pub mod snapshot;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,11 +177,16 @@ pub enum SelectError {
 
 #[derive(Debug)]
 pub struct RoutingTable {
-    /// Fingerprint of the routing data; reported in usage events.
+    /// Version reported in usage events: the control-plane snapshot version
+    /// in snapshot mode, or a fingerprint of the local routing data in
+    /// static mode.
     pub version: u64,
     pub max_pre_send_attempts: u32,
     load_balancing: LoadBalancingConfig,
     models: HashMap<String, PublicModel>,
+    /// Backend runtimes by id, kept for state inheritance across snapshot
+    /// swaps (draft §10.3).
+    backends: HashMap<String, Arc<BackendRuntime>>,
     rng: Mutex<Rng>,
 }
 
@@ -188,11 +194,17 @@ impl RoutingTable {
     /// Validates routing data, resolves credentials (fail-fast), and builds
     /// runtime state. Backends with `enabled = false` are dropped along with
     /// targets referencing them.
+    ///
+    /// `prev` enables state inheritance across snapshot swaps: a backend
+    /// whose id, protocol, origin, credential, and capacity are unchanged
+    /// keeps its runtime (EWMA, circuit breaker, inflight permits, disabled
+    /// flag). Any change resets that backend's state (draft §10.3).
     pub fn compile(
         credentials: &HashMap<String, CredentialConfig>,
         backends: &HashMap<String, BackendConfig>,
         models: &HashMap<String, ModelConfig>,
         routing: &RoutingConfig,
+        prev: Option<&RoutingTable>,
     ) -> anyhow::Result<Self> {
         config::validate_routing_data(credentials, backends, models, routing)?;
 
@@ -221,6 +233,16 @@ impl RoutingTable {
                         &credentials[&backend.credential_ref],
                     )
                 })?;
+            if let Some(inherited) = prev.and_then(|p| p.backends.get(id.as_str())) {
+                let unchanged = inherited.protocol == backend.protocol
+                    && inherited.origin == origin
+                    && inherited.credential.expose() == credential.expose()
+                    && inherited.capacity == backend.max_inflight_per_node;
+                if unchanged {
+                    runtimes.insert(id.as_str(), Arc::clone(inherited));
+                    continue;
+                }
+            }
             runtimes.insert(
                 id.as_str(),
                 Arc::new(BackendRuntime {
@@ -272,6 +294,10 @@ impl RoutingTable {
             max_pre_send_attempts: routing.max_pre_send_attempts,
             load_balancing: lb.clone(),
             models: table_models,
+            backends: runtimes
+                .into_iter()
+                .map(|(id, runtime)| (id.to_string(), runtime))
+                .collect(),
             rng: Mutex::new(Rng::from_entropy()),
         })
     }
@@ -279,6 +305,11 @@ impl RoutingTable {
     #[cfg(test)]
     pub fn reseed(&self, seed: u64) {
         *self.rng.lock().expect("rng lock") = Rng::new(seed);
+    }
+
+    /// Backend runtime by id.
+    pub fn backend(&self, id: &str) -> Option<&Arc<BackendRuntime>> {
+        self.backends.get(id)
     }
 
     /// Public model names for `GET /v1/models`: OpenAI-compatible, enabled,
@@ -522,7 +553,7 @@ mod tests {
         let key = env_key(test);
         std::env::set_var(&key, "sk-test-value");
         let (credentials, backends, models, routing) = fixture(&key);
-        RoutingTable::compile(&credentials, &backends, &models, &routing).expect("compile")
+        RoutingTable::compile(&credentials, &backends, &models, &routing, None).expect("compile")
     }
 
     #[test]
@@ -555,7 +586,7 @@ mod tests {
     #[test]
     fn missing_env_credential_fails_fast() {
         let (credentials, backends, models, routing) = fixture("SCOOTGATE_TEST_DEFINITELY_UNSET");
-        let error = RoutingTable::compile(&credentials, &backends, &models, &routing)
+        let error = RoutingTable::compile(&credentials, &backends, &models, &routing, None)
             .expect_err("missing env must fail");
         assert!(error.to_string().contains("is not set"), "{error}");
     }
@@ -644,7 +675,8 @@ mod tests {
             .unwrap()
             .targets
             .retain(|t| t.backend == "b2");
-        let table = RoutingTable::compile(&credentials, &backends, &models, &routing).unwrap();
+        let table =
+            RoutingTable::compile(&credentials, &backends, &models, &routing, None).unwrap();
         assert_eq!(
             table
                 .select(
@@ -800,7 +832,8 @@ mod tests {
                 }],
             },
         );
-        let table = RoutingTable::compile(&credentials, &backends, &models, &routing).unwrap();
+        let table =
+            RoutingTable::compile(&credentials, &backends, &models, &routing, None).unwrap();
         assert_eq!(table.openai_model_names(), vec!["chat"]);
     }
 
@@ -823,7 +856,8 @@ mod tests {
         let targets = &mut models.get_mut("chat").unwrap().targets;
         targets[0].weight = 300; // b1
         targets[1].weight = 100; // b2
-        let table = RoutingTable::compile(&credentials, &backends, &models, &routing).unwrap();
+        let table =
+            RoutingTable::compile(&credentials, &backends, &models, &routing, None).unwrap();
         table.reseed(4242);
         let mut b1_hits = 0u32;
         const DRAWS: u32 = 4_000;

@@ -8,6 +8,7 @@
 //! `event_id` so the control plane can deduplicate at-least-once delivery.
 
 use super::auth::Authorizer;
+use super::routing::snapshot::RoutingHandle;
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,6 +87,10 @@ impl GateMqttConfig {
 
     fn notify_topic(&self) -> String {
         format!("{}/auth/notify", self.topic_prefix.trim())
+    }
+
+    fn routing_notify_topic(&self) -> String {
+        format!("{}/routing/notify", self.topic_prefix.trim())
     }
 }
 
@@ -269,8 +274,11 @@ pub struct GateMqtt {
     usage_rx: mpsc::Receiver<UsageEvent>,
     usage_topic: String,
     notify_topic: String,
+    routing_notify_topic: String,
     authorizer: Arc<Authorizer>,
     kick: Arc<Notify>,
+    routing: Arc<RoutingHandle>,
+    routing_kick: Arc<Notify>,
 }
 
 impl GateMqtt {
@@ -279,6 +287,8 @@ impl GateMqtt {
         instance_id: &str,
         authorizer: Arc<Authorizer>,
         kick: Arc<Notify>,
+        routing: Arc<RoutingHandle>,
+        routing_kick: Arc<Notify>,
     ) -> anyhow::Result<Self> {
         let (host, port, tls) = parse_broker_url(&config.broker)?;
         let mut options = MqttOptions::new(config.effective_client_id(instance_id), host, port);
@@ -301,8 +311,11 @@ impl GateMqtt {
             usage_rx,
             usage_topic: config.usage_topic(),
             notify_topic: config.notify_topic(),
+            routing_notify_topic: config.routing_notify_topic(),
             authorizer,
             kick,
+            routing,
+            routing_kick,
         })
     }
 
@@ -320,8 +333,11 @@ impl GateMqtt {
             mut usage_rx,
             usage_topic,
             notify_topic,
+            routing_notify_topic,
             authorizer,
             kick,
+            routing,
+            routing_kick,
         } = self;
 
         let publisher_client = client.clone();
@@ -361,16 +377,24 @@ impl GateMqtt {
             };
             match event {
                 Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                    info!(topic = %notify_topic, "gate mqtt connected");
+                    info!(topic = %notify_topic, routing_topic = %routing_notify_topic, "gate mqtt connected");
                     // (Re)subscribe on every session: clean sessions do not
                     // persist subscriptions across reconnects.
                     if let Err(error) = client.subscribe(&notify_topic, QoS::AtLeastOnce).await {
                         warn!(%error, "gate mqtt subscribe enqueue failed");
                     }
+                    if let Err(error) = client
+                        .subscribe(&routing_notify_topic, QoS::AtLeastOnce)
+                        .await
+                    {
+                        warn!(%error, "gate mqtt routing subscribe enqueue failed");
+                    }
                 }
                 Ok(Event::Incoming(Incoming::Publish(publish))) => {
                     if publish.topic == notify_topic {
                         handle_auth_notify(&publish.payload, &authorizer, &kick);
+                    } else if publish.topic == routing_notify_topic {
+                        handle_routing_notify(&publish.payload, &routing, &routing_kick);
                     }
                 }
                 Ok(_) => {}
@@ -413,6 +437,35 @@ fn handle_auth_notify(payload: &[u8], authorizer: &Authorizer, kick: &Notify) {
         debug!(
             announced = message.version,
             seen, "gate auth notify: kicking snapshot sync"
+        );
+        kick.notify_one();
+    }
+}
+
+/// Routing snapshot notification: same contract as auth — only a hint to
+/// poll, only strictly newer versions kick, never a direct state change
+/// (draft §17.7).
+fn handle_routing_notify(payload: &[u8], routing: &RoutingHandle, kick: &Notify) {
+    if payload.len() > MAX_NOTIFY_PAYLOAD_BYTES {
+        warn!("gate routing notify payload too large; ignored");
+        return;
+    }
+    #[derive(Deserialize)]
+    struct NotifyMessage {
+        version: u64,
+    }
+    let message: NotifyMessage = match serde_json::from_slice(payload) {
+        Ok(message) => message,
+        Err(error) => {
+            warn!(%error, "gate routing notify payload malformed; ignored");
+            return;
+        }
+    };
+    let seen = routing.snapshot_version();
+    if message.version > seen {
+        debug!(
+            announced = message.version,
+            seen, "gate routing notify: kicking snapshot sync"
         );
         kick.notify_one();
     }
@@ -549,6 +602,24 @@ mod tests {
                 .await
                 .is_err(),
             "stale or malformed notifications must not kick"
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_notifications_kick_only_for_strictly_newer_versions() {
+        let routing = RoutingHandle::new_snapshot(Duration::from_secs(300));
+        let kick = Arc::new(Notify::new());
+        handle_routing_notify(br#"{"version":7}"#, &routing, &kick);
+        tokio::time::timeout(Duration::from_secs(1), kick.notified())
+            .await
+            .expect("a newer routing version must kick the syncer");
+        handle_routing_notify(b"not json", &routing, &kick);
+        handle_routing_notify(br#"{"version":0}"#, &routing, &kick);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), kick.notified())
+                .await
+                .is_err(),
+            "stale or malformed routing notifications must not kick"
         );
     }
 }

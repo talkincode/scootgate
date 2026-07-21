@@ -29,6 +29,7 @@ use auth::{AuthSyncer, Authorizer};
 use egress::EgressClient;
 use mqtt::{GateMqtt, UsageReporter};
 use routing::config::{BackendConfig, CredentialConfig, ModelConfig, RoutingConfig};
+use routing::snapshot::{RoutingHandle, RoutingSourceConfig, RoutingSourceMode, RoutingSyncer};
 use routing::RoutingTable;
 
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
@@ -48,6 +49,8 @@ pub struct ScootGateConfig {
     pub api: api::ApiConfig,
     #[serde(default)]
     pub routing: RoutingConfig,
+    #[serde(default)]
+    pub routing_source: RoutingSourceConfig,
     #[serde(default)]
     pub credentials: HashMap<String, CredentialConfig>,
     #[serde(default)]
@@ -93,12 +96,20 @@ impl ScootGateConfig {
         self.auth.validate()?;
         self.egress.validate()?;
         self.api.validate()?;
-        routing::config::validate_routing_data(
-            &self.credentials,
-            &self.backends,
-            &self.models,
-            &self.routing,
-        )?;
+        self.routing_source.validate(&self.backends, &self.models)?;
+        match self.routing_source.mode {
+            // Static: the local TOML must fully describe the routing data.
+            RoutingSourceMode::Static => routing::config::validate_routing_data(
+                &self.credentials,
+                &self.backends,
+                &self.models,
+                &self.routing,
+            )?,
+            // Snapshot: routing data arrives later; validate what is local.
+            RoutingSourceMode::Snapshot => {
+                routing::config::validate_routing_params(&self.credentials, &self.routing)?
+            }
+        }
         if let Some(tls) = &self.server.tls {
             tls.validate()?;
         }
@@ -289,6 +300,7 @@ pub struct ScootGateService {
     gateway: Arc<ApiGateway>,
     tls_acceptor: Option<TlsAcceptor>,
     mqtt: GateMqtt,
+    routing_syncer: Option<RoutingSyncer>,
     api_limits: ListenerLimits,
     health_limits: ListenerLimits,
 }
@@ -310,13 +322,38 @@ impl ScootGateService {
         let egress = Arc::new(EgressClient::new(config.egress.clone()));
         // Credential resolution is fail-fast: a gate that cannot present a
         // backend credential must not start.
-        let table = Arc::new(RoutingTable::compile(
-            &config.credentials,
-            &config.backends,
-            &config.models,
-            &config.routing,
-        )?);
-        let gateway = Arc::new(ApiGateway::new(&config.api, table)?);
+        let routing_handle = match config.routing_source.mode {
+            RoutingSourceMode::Static => RoutingHandle::new_static(RoutingTable::compile(
+                &config.credentials,
+                &config.backends,
+                &config.models,
+                &config.routing,
+                None,
+            )?),
+            // Fail-closed: no routing data (and no readiness) until a
+            // snapshot is applied from cache or the control plane.
+            RoutingSourceMode::Snapshot => RoutingHandle::new_snapshot(Duration::from_secs(
+                config.routing_source.max_stale_secs,
+            )),
+        };
+        let routing_syncer = match config.routing_source.mode {
+            RoutingSourceMode::Static => None,
+            RoutingSourceMode::Snapshot => {
+                let syncer = RoutingSyncer::new(
+                    config.routing_source.clone(),
+                    routing_handle.clone(),
+                    config.credentials.clone(),
+                    config.routing.clone(),
+                )?;
+                syncer.load_cache();
+                Some(syncer)
+            }
+        };
+        let routing_kick = routing_syncer
+            .as_ref()
+            .map(RoutingSyncer::kick_handle)
+            .unwrap_or_default();
+        let gateway = Arc::new(ApiGateway::new(&config.api, routing_handle.clone())?);
         let tls_acceptor = config
             .server
             .tls
@@ -328,8 +365,14 @@ impl ScootGateService {
             &config.instance_id,
             authorizer.clone(),
             syncer.kick_handle(),
+            routing_handle.clone(),
+            routing_kick,
         )?;
-        let health = RuntimeHealth::new(config.instance_id.clone(), authorizer.clone());
+        let health = RuntimeHealth::new(
+            config.instance_id.clone(),
+            authorizer.clone(),
+            routing_handle.clone(),
+        );
 
         info!(
             instance_id = %config.instance_id,
@@ -352,6 +395,7 @@ impl ScootGateService {
             gateway,
             tls_acceptor,
             mqtt,
+            routing_syncer,
             api_limits: ListenerLimits::from_server(&config.server),
             health_limits: ListenerLimits::from_health(&config.health),
         })
@@ -372,6 +416,7 @@ impl ScootGateService {
             gateway,
             tls_acceptor,
             mqtt,
+            routing_syncer,
             api_limits,
             health_limits,
         } = self;
@@ -400,6 +445,13 @@ impl ScootGateService {
             mqtt.run(mqtt_shutdown).await;
             Ok(())
         });
+        if let Some(routing_syncer) = routing_syncer {
+            let routing_shutdown = shutdown.clone();
+            services.spawn(async move {
+                routing_syncer.run_polling(routing_shutdown).await;
+                Ok(())
+            });
+        }
         services.spawn(async move {
             syncer.run_polling(shutdown).await;
             Ok(())
@@ -429,14 +481,20 @@ pub struct RuntimeHealth {
     instance_id: String,
     draining: AtomicBool,
     authorizer: Arc<Authorizer>,
+    routing: Arc<RoutingHandle>,
 }
 
 impl RuntimeHealth {
-    fn new(instance_id: String, authorizer: Arc<Authorizer>) -> Arc<Self> {
+    fn new(
+        instance_id: String,
+        authorizer: Arc<Authorizer>,
+        routing: Arc<RoutingHandle>,
+    ) -> Arc<Self> {
         Arc::new(RuntimeHealth {
             instance_id,
             draining: AtomicBool::new(false),
             authorizer,
+            routing,
         })
     }
 
@@ -447,7 +505,8 @@ impl RuntimeHealth {
     fn snapshot(&self, liveness: bool) -> HealthSnapshot<'_> {
         let draining = self.draining.load(Ordering::Acquire);
         let auth_snapshot_version = self.authorizer.version();
-        let ready = auth_snapshot_version > 0 && !draining;
+        let routing_ready = self.routing.ready();
+        let ready = auth_snapshot_version > 0 && routing_ready && !draining;
         let status = if liveness {
             "alive"
         } else if draining {
@@ -464,6 +523,7 @@ impl RuntimeHealth {
             status,
             ready,
             auth_snapshot_version,
+            routing_snapshot_version: self.routing.snapshot_version(),
         }
     }
 }
@@ -476,6 +536,8 @@ struct HealthSnapshot<'a> {
     status: &'static str,
     ready: bool,
     auth_snapshot_version: u64,
+    /// Control-plane routing snapshot version; 0 in static mode.
+    routing_snapshot_version: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1145,6 +1207,62 @@ targets = [{ backend = "b1", model = "gpt-real" }]
 broker = "mqtt://10.0.0.9:1883"
 "#,
                 "auth.poll_interval_secs",
+            ),
+            (
+                "snapshot-mode-with-local-routing-data",
+                r#"
+instance_id = "gate-1"
+[server]
+listen = "127.0.0.1:8081"
+[auth]
+snapshot_url = "https://cp.example.com/snapshot"
+token = "gate-token"
+[egress]
+kind = "http_connect"
+addr = "10.0.0.5:8080"
+username = "gate-egress"
+password = "secret"
+[routing_source]
+mode = "snapshot"
+snapshot_url = "https://cp.example.com/routing-snapshot"
+token_env = "SCOOTGATE_TEST_ROUTING_TOKEN"
+[credentials.main]
+env = "SCOOTGATE_TEST_OPENAI_KEY"
+[backends.b1]
+protocol = "openai_compatible"
+upstream = "https://api.openai.com"
+credential_ref = "main"
+[models.gpt]
+protocol = "openai_compatible"
+targets = [{ backend = "b1", model = "gpt-real" }]
+[mqtt]
+broker = "mqtt://10.0.0.9:1883"
+"#,
+                "forbids local",
+            ),
+            (
+                "snapshot-mode-without-token-env",
+                r#"
+instance_id = "gate-1"
+[server]
+listen = "127.0.0.1:8081"
+[auth]
+snapshot_url = "https://cp.example.com/snapshot"
+token = "gate-token"
+[egress]
+kind = "http_connect"
+addr = "10.0.0.5:8080"
+username = "gate-egress"
+password = "secret"
+[routing_source]
+mode = "snapshot"
+snapshot_url = "https://cp.example.com/routing-snapshot"
+[credentials.main]
+env = "SCOOTGATE_TEST_OPENAI_KEY"
+[mqtt]
+broker = "mqtt://10.0.0.9:1883"
+"#,
+                "token_env",
             ),
             (
                 "missing-routing-data",
