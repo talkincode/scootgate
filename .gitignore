@@ -1,0 +1,11 @@
+# Rust build artifacts
+/target
+
+# Local runtime state and secret-bearing configuration
+/data
+/logs
+/scootgate.toml
+.env
+*.pem
+*.key
+*.crt

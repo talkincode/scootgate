@@ -1,0 +1,142 @@
+instance_id = "dev-01"
+
+# Public API listener serving the provider ingress below. All other routes
+# return a stable 404; there is no management endpoint on this listener.
+# Configure [server.tls] to terminate TLS natively (TLS 1.2+, HTTP/1.1);
+# without it the listener speaks plaintext (development mode only).
+[server]
+listen = "127.0.0.1:8081"
+max_concurrent_requests = 1024
+request_head_timeout_ms = 5000
+
+# [server.tls]
+# cert = "/etc/scootgate/tls/fullchain.pem"
+# key = "/etc/scootgate/tls/privkey.pem"
+
+# Keep operational endpoints off the public API listener.
+[health]
+listen = "127.0.0.1:9091"
+max_concurrent_requests = 64
+request_head_timeout_ms = 5000
+
+# Control-plane authorization sync (required). ScootGate consumes versioned
+# API-key snapshots that carry SHA-256 digests only — the cache below never
+# contains raw customer keys. Requests are rejected with 401 until a valid
+# snapshot has been loaded from the cache or the control plane.
+[auth]
+snapshot_url = "https://control-plane.example.com/api/gate/auth-snapshot"
+token = "REPLACE_WITH_DEDICATED_GATE_SERVICE_TOKEN"
+cache_path = "./data/scootgate-auth-snapshot.json"
+poll_interval_secs = 30
+
+# Proxy-only backend connections (required). Every provider connection goes
+# through this remote upstream HTTP CONNECT or SOCKS5 listener with a dedicated
+# ScootGate service account — there is no direct-provider fallback and no
+# certificate-validation bypass. Keep this endpoint on a private network or
+# enable tls = true.
+[egress]
+kind = "http_connect"
+addr = "10.0.0.5:8080"
+username = "REPLACE_WITH_DEDICATED_GATE_EGRESS_USER"
+password = "REPLACE_WITH_DEDICATED_GATE_EGRESS_PASSWORD"
+# tls = false
+# connect_timeout_ms = 10000
+
+# Provider API ingress bounds. The ScootGate serves three surfaces:
+# POST /v1/chat/completions (OpenAI-compatible), POST /v1/messages
+# (Anthropic Messages), and GET /v1/models (public model listing), both
+# non-streaming and SSE.
+[api]
+max_request_body_bytes = 1048576
+response_head_timeout_ms = 30000
+stream_idle_timeout_ms = 300000
+
+# Request routing bounds. max_pre_send_attempts = 2 allows exactly one safe
+# reselect onto a different backend, and only while the request provably
+# never left the gate (egress connect / provider TLS failed). There is no
+# retry after any byte may have reached a provider.
+[routing]
+max_pre_send_attempts = 2
+
+[routing.load_balancing]
+algorithm = "weighted_p2c" # or "weighted_random" (degraded fallback)
+ewma_alpha = 0.2
+initial_first_byte_ms = 1000
+slow_start_secs = 30
+
+[routing.circuit_breaker]
+failure_threshold = 3
+failure_window_secs = 30
+cooldown_secs = 30
+half_open_max_requests = 1
+throttle_cooldown_secs = 10
+
+# Backend credentials. Values are never written in this file: each entry
+# names either an environment variable or a file path holding the secret.
+# Missing credentials fail startup.
+[credentials.openai-main]
+env = "SCOOTGATE_OPENAI_API_KEY"
+
+[credentials.anthropic-main]
+file = "/etc/scootgate/secrets/anthropic-api-key"
+
+# Concrete API origins. The client's ScootGate API key never reaches a
+# backend — the gate injects the referenced credential. Upstreams are
+# origins only (no path); https upstreams get mandatory certificate
+# validation through the egress tunnel, and plain http is allowed on
+# loopback hosts only.
+[backends.openai-primary]
+protocol = "openai_compatible"
+upstream = "https://api.openai.com"
+credential_ref = "openai-main"
+max_inflight_per_node = 64
+
+[backends.anthropic-primary]
+protocol = "anthropic_messages"
+upstream = "https://api.anthropic.com"
+credential_ref = "anthropic-main"
+max_inflight_per_node = 64
+
+# Public models. Clients only ever see these names; each target maps the
+# public model to a backend's real model name with a selection weight and
+# capability flags. Requests demanding a capability a target lacks are
+# never routed to it.
+[models.gpt-fast]
+protocol = "openai_compatible"
+
+[[models.gpt-fast.targets]]
+backend = "openai-primary"
+model = "gpt-4o-mini"
+weight = 100
+# supports_stream = true
+# supports_tools = true
+# supports_json_schema = true
+
+[models.claude-fast]
+protocol = "anthropic_messages"
+
+[[models.claude-fast.targets]]
+backend = "anthropic-primary"
+model = "claude-3-5-haiku-latest"
+weight = 100
+
+# MQTT plane (required): idempotent usage events out on {topic_prefix}/usage,
+# authorization-sync notifications in on {topic_prefix}/auth/notify. Best
+# effort by design — a broker outage never blocks the data path (events are
+# queued in a bounded buffer and dropped on overflow), and notifications only
+# accelerate the [auth] poll: the versioned snapshot stays the sole source of
+# truth. Usage events carry key/tenant identifiers and byte counts only,
+# never raw API keys.
+[mqtt]
+broker = "mqtt://10.0.0.6:1883"
+# username = ""
+# password = ""
+# topic_prefix = "scootgate"
+# client_id = "scootgate-dev-01"
+# queue_capacity = 1024
+
+[shutdown]
+grace_period_secs = 30
+
+[log]
+level = "info"
