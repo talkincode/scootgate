@@ -1,0 +1,90 @@
+instance_id = "scootgate-prod-b"
+
+[server]
+listen = "0.0.0.0:8443"
+max_concurrent_requests = 2048
+request_head_timeout_ms = 5000
+
+[server.tls]
+cert = "/etc/scootgate/tls/fullchain.pem"
+key = "/etc/scootgate/tls/privkey.pem"
+
+[health]
+listen = "127.0.0.1:9090"
+max_concurrent_requests = 64
+request_head_timeout_ms = 2000
+
+[auth]
+snapshot_url = "https://control.example.com/v1/scootgate/auth-snapshot"
+token = "REPLACE_WITH_AUTH_CONTROL_PLANE_TOKEN"
+cache_path = "/var/lib/scootgate/auth-snapshot.json"
+poll_interval_secs = 30
+
+[egress]
+kind = "http_connect"
+addr = "egress-proxy.internal.example.com:8443"
+username = "scootgate-prod-b"
+password = "REPLACE_WITH_EGRESS_SERVICE_PASSWORD"
+tls = true
+connect_timeout_ms = 5000
+
+[api]
+max_request_body_bytes = 1048576
+response_head_timeout_ms = 30000
+stream_idle_timeout_ms = 300000
+
+[routing]
+max_pre_send_attempts = 2
+
+[routing.load_balancing]
+algorithm = "weighted_p2c"
+ewma_alpha = 0.2
+initial_first_byte_ms = 1000
+slow_start_secs = 30
+
+[routing.circuit_breaker]
+failure_threshold = 3
+failure_window_secs = 30
+cooldown_secs = 30
+half_open_max_requests = 1
+throttle_cooldown_secs = 10
+
+[routing_source]
+mode = "snapshot"
+snapshot_url = "https://control.example.com/v1/scootgate/routing-snapshot"
+token_env = "SCOOTGATE_ROUTING_TOKEN"
+cache_path = "/var/lib/scootgate/routing-snapshot.json"
+poll_interval_secs = 30
+max_stale_secs = 300
+
+[credentials.openai-primary]
+file = "/run/secrets/openai-primary-api-key"
+
+[credentials.compatible-backup]
+file = "/run/secrets/compatible-backup-api-key"
+
+[credentials.anthropic-primary]
+file = "/run/secrets/anthropic-primary-api-key"
+
+[usage]
+schema = 2
+delivery = "mqtt_outbox"
+authoritative = false
+outbox_path = "/var/lib/scootgate/usage-outbox"
+max_outbox_bytes = 1073741824
+flush_interval_ms = 500
+on_full = "drop_newest"
+
+[mqtt]
+broker = "mqtts://mqtt.internal.example.com:8883"
+username = "scootgate-prod-b"
+password = "REPLACE_WITH_MQTT_SERVICE_PASSWORD"
+topic_prefix = "scootgate/prod"
+client_id = "scootgate-prod-b"
+queue_capacity = 8192
+
+[shutdown]
+grace_period_secs = 60
+
+[log]
+level = "info"

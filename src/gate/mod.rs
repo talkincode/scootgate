@@ -907,6 +907,64 @@ mod tests {
     }
 
     #[test]
+    fn documented_scenarios_parse_and_validate() {
+        let static_config: ScootGateConfig =
+            toml::from_str(include_str!("../../docs/examples/static-production.toml"))
+                .expect("static production scenario parses");
+        static_config
+            .validate()
+            .expect("static production scenario validates");
+        assert_eq!(
+            static_config.routing_source.mode,
+            super::routing::snapshot::RoutingSourceMode::Static
+        );
+        assert_eq!(static_config.backends.len(), 3);
+        assert_eq!(static_config.models["chat-fast"].targets.len(), 2);
+
+        let snapshot_config: ScootGateConfig =
+            toml::from_str(include_str!("../../docs/examples/snapshot-node.toml"))
+                .expect("snapshot node scenario parses");
+        snapshot_config
+            .validate()
+            .expect("snapshot node scenario validates");
+        assert_eq!(
+            snapshot_config.routing_source.mode,
+            super::routing::snapshot::RoutingSourceMode::Snapshot
+        );
+        assert!(snapshot_config.backends.is_empty());
+        assert!(snapshot_config.models.is_empty());
+
+        let auth: super::auth::RawAuthSnapshot =
+            serde_json::from_str(include_str!("../../docs/examples/auth-snapshot.json"))
+                .expect("documented auth snapshot parses");
+        let authorizer = super::auth::Authorizer::new();
+        assert_eq!(
+            authorizer
+                .apply(auth)
+                .expect("documented auth snapshot validates"),
+            7
+        );
+
+        let mut versions = Vec::new();
+        for input in [
+            include_str!("../../docs/examples/routing-snapshot-v41.json"),
+            include_str!("../../docs/examples/routing-snapshot-v42.json"),
+        ] {
+            let snapshot: super::routing::snapshot::RawRoutingSnapshot =
+                serde_json::from_str(input).expect("documented routing snapshot parses");
+            super::routing::config::validate_routing_data(
+                &snapshot_config.credentials,
+                &snapshot.backends,
+                &snapshot.models,
+                &snapshot_config.routing,
+            )
+            .expect("documented routing snapshot validates");
+            versions.push(snapshot.version);
+        }
+        assert_eq!(versions, vec![41, 42]);
+    }
+
+    #[test]
     fn gate_config_rejects_unsafe_or_ambiguous_boundaries() {
         for (name, input, expected) in [
             (

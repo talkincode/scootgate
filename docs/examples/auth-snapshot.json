@@ -1,0 +1,17 @@
+{
+  "version": 7,
+  "keys": [
+    {
+      "key_id": "demo-active",
+      "tenant_id": "tenant-demo",
+      "key_sha256": "299ccbc5cc6d53eb7860d96cb94e58213a550cd3aaa12d18f6ec2a3b305808a4",
+      "status": "active"
+    },
+    {
+      "key_id": "demo-revoked",
+      "tenant_id": "tenant-demo",
+      "key_sha256": "7077d33f1bf541153b1040c55f8df93735c8b118e9ab74d39e0f3a2f26e49b4f",
+      "status": "revoked"
+    }
+  ]
+}

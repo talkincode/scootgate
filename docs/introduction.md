@@ -10,6 +10,8 @@ Provider 凭据以及请求正文不会进入日志或用量事件。
 
 ## 文档导航
 
+- [生产最佳实践](best-practices.md)：安全边界、容量、发布、监控与故障演练。
+- [完整场景](scenarios/index.md)：可复制的 static 与 snapshot 生产部署。
 - [项目画像与方向](roadmap.md)：项目目标、非目标铁律、当前能力与验收矩阵。
 - [模型路由与负载均衡开发草案](model-routing-load-balancing-draft.md)：
   分布式路由、负载均衡、故障隔离、快照与用量 outbox 的设计基线。
