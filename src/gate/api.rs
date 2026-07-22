@@ -24,10 +24,10 @@ use tracing::{debug, warn};
 
 use super::auth::AuthorizedKey;
 use super::egress::EgressClient;
-use super::mqtt::{UsageReporter, UsageSample};
 use super::routing::config::ProviderProtocol;
 use super::routing::snapshot::RoutingHandle;
 use super::routing::{RequiredCapabilities, RoutingTable, SelectError, Selection};
+use super::usage::{ProviderUsageCapture, UsageReporter, UsageSample};
 use crate::io::IoStream;
 
 #[cfg(test)]
@@ -337,9 +337,9 @@ impl ApiGateway {
                 Ok((upstream, response_head, early_body)) => {
                     let now = tokio::time::Instant::now();
                     let backend = &selection.target.backend;
-                    backend
-                        .ewma
-                        .observe(attempt_started.elapsed().as_secs_f64() * 1_000.0);
+                    let first_byte = attempt_started.elapsed();
+                    let first_byte_ms = first_byte.as_millis() as u64;
+                    backend.ewma.observe(first_byte.as_secs_f64() * 1_000.0);
                     let provider_status = parse_status_code(&response_head);
 
                     if provider_status == 401 || provider_status == 403 {
@@ -357,15 +357,17 @@ impl ApiGateway {
                             backend.circuit.on_success(now);
                         }
                         drop(upstream);
-                        reporter.report(usage.failed(
+                        let mut sample = usage.failed(
                             502,
                             "upstream_auth_rejected",
                             &public_model,
                             Some(upstream_model),
                             attempted,
                             "provider_auth",
-                            "sent",
-                        ));
+                            "response_received",
+                        );
+                        sample.first_byte_ms = Some(first_byte_ms);
+                        reporter.report(sample);
                         return respond_json(
                             &mut stream,
                             502,
@@ -387,11 +389,13 @@ impl ApiGateway {
                     }
 
                     let client_head = filter_response_head(&response_head);
+                    let mut token_capture = ProviderUsageCapture::new(protocol);
+                    token_capture.observe(&early_body);
                     stream.write_all(client_head.as_bytes()).await?;
                     if !early_body.is_empty() {
                         stream.write_all(&early_body).await?;
                     }
-                    let relayed = self.relay_body(stream, upstream).await;
+                    let relayed = self.relay_body(stream, upstream, &mut token_capture).await;
                     let body_bytes = early_body.len() as u64 + *relayed.as_ref().unwrap_or(&0);
                     let outcome = if provider_status == 429 {
                         "throttled"
@@ -405,10 +409,12 @@ impl ApiGateway {
                         Some(upstream_model),
                         attempted,
                         "",
-                        "sent",
+                        "response_received",
                     );
                     sample.failure_stage = None;
                     sample.response_body_bytes = body_bytes;
+                    sample.token_usage = token_capture.finish();
+                    sample.first_byte_ms = Some(first_byte_ms);
                     reporter.report(sample);
                     return relayed.map(|_| ());
                 }
@@ -699,6 +705,7 @@ impl ApiGateway {
         &self,
         stream: Box<dyn IoStream>,
         mut upstream: Box<dyn IoStream>,
+        token_capture: &mut ProviderUsageCapture,
     ) -> io::Result<u64> {
         let (mut client_read, mut client_write) = tokio::io::split(stream);
         let mut provider_buf = [0u8; 8 * 1024];
@@ -710,6 +717,7 @@ impl ApiGateway {
                     match read {
                         Ok(Ok(0)) => break,
                         Ok(Ok(n)) => {
+                            token_capture.observe(&provider_buf[..n]);
                             // A stalled client must not hold the provider
                             // tunnel open forever: the write shares the idle
                             // budget, and a timeout tears the relay down.
@@ -780,8 +788,10 @@ impl UsageBuilder {
             failure_stage: Some("selection"),
             send_state: "not_sent",
             routing_version: self.routing_version,
+            token_usage: None,
             request_body_bytes: self.request_body_bytes,
             response_body_bytes: 0,
+            first_byte_ms: None,
             duration_ms: self.started.elapsed().as_millis() as u64,
         }
     }
@@ -813,8 +823,10 @@ impl UsageBuilder {
             failure_stage: (!failure_stage.is_empty()).then_some(failure_stage),
             send_state,
             routing_version: self.routing_version,
+            token_usage: None,
             request_body_bytes: self.request_body_bytes,
             response_body_bytes: 0,
+            first_byte_ms: None,
             duration_ms: self.started.elapsed().as_millis() as u64,
         }
     }
@@ -1513,8 +1525,9 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
+        let mut token_capture = ProviderUsageCapture::new(ProviderProtocol::OpenaiCompatible);
         gateway
-            .relay_body(Box::new(server), Box::new(upstream))
+            .relay_body(Box::new(server), Box::new(upstream), &mut token_capture)
             .await
             .expect("relay");
         assert!(

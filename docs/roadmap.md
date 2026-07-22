@@ -66,9 +66,14 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
   客户端取消传播；证据：
   `gate_streams_anthropic_sse_incrementally_and_propagates_client_cancel`、
   `gate_streams_ollama_openai_compatible_sse_to_completion`。
-- **用量事件上报**：MQTT schema 2（含路由字段：public_model／backend_id／
-  send_state／failure_stage 等），幂等 `event_id`，不含客户端 key；
-  证据：`gate_publishes_idempotent_usage_events_for_relayed_requests`。
+- **可靠用量事件上报**：非权威 schema 2 事件先原子写入有界磁盘 outbox，
+  MQTT QoS 1 PUBACK 后删除；断线／重启按稳定 `event_id` 重放，满盘
+  `drop_newest` 并计数但数据面继续服务。事件含路由、发送态、计费态、
+  首包时延以及 Provider 原生 token usage（缺失为 `null`，不估算），
+  不含凭据、请求或响应正文；证据：
+  `gate_publishes_idempotent_usage_events_for_relayed_requests`、
+  `gate_replays_persisted_usage_after_restart_and_puback_removes_it`、
+  `gate_drops_new_usage_when_the_outbox_is_full_but_keeps_serving`。
 - **授权刷新通知**：MQTT 通知触发受认证的完整重拉；证据：
   `gate_repolls_the_control_plane_when_mqtt_announces_a_newer_snapshot`。
 - **有界防护**：慢请求头超时、在途并发上限；证据：
@@ -109,8 +114,8 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
   `gate_boots_from_a_routing_snapshot_and_hot_swaps_to_newer_versions`、
   `gate_keeps_the_last_good_snapshot_when_the_control_plane_serves_garbage`。
 
-尚不存在的能力（勿当现状）：dns-controller、
-磁盘 outbox、`/metrics` 端点、用量 token 解析——均属"方向与意图"。
+尚不存在的能力（勿当现状）：dns-controller、`/metrics` 端点——
+均属"方向与意图"。
 
 ## 非目标（铁律）
 
@@ -139,8 +144,9 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 - **版本化路由快照**：已达成——路由数据与凭据分离（static 模式），
   snapshot 模式下控制面下发、校验后原子替换、static/snapshot 互斥。
   服务于"坏配置整体拒绝"。
-- **用量事件 schema v2 与磁盘 outbox**：schema 2 已达成；磁盘 outbox
-  （满盘丢新并告警）与 token 解析待做。仍为非权威观测通道。
+- **用量事件 schema v2 与磁盘 outbox**：已达成——有界持久化、QoS 1
+  确认后删除、重启重放、满盘丢新并告警，以及 Provider 原生 token usage
+  提取；仍严格是非权威观测通道。
 - **待定**：`/metrics` 端点（草案 §18.3）。
 - **已决**：Anthropic Messages 前端入口保留为独立协议面
   `anthropic_messages`（草案 §23 冻结项已落地）。
@@ -177,7 +183,7 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 | OpenAI 兼容转发 | 高（计费副作用） | ✅ | ✅ 出口不可达→502 | ✅ 同鉴权行 | 不适用（无状态变更；禁止重试是铁律） | `gate_relays_openai_chat_completions_through_the_egress_proxy`、`gate_relays_ollama_openai_compatible_chat_completion_verbatim` |
 | Anthropic 转发与 SSE | 高（计费副作用） | ✅ | ✅ 客户端取消传播 | ✅ 同鉴权行 | 不适用（同上） | `gate_streams_anthropic_sse_incrementally_and_propagates_client_cancel`、`gate_streams_ollama_openai_compatible_sse_to_completion` |
 | 强制 forward proxy 出站 | 高 | ✅ 转发测试断言 CONNECT | ✅ 不可达→502 无直连 | 不适用（服务身份来自环境） | 不适用（无状态变更） | `gate_maps_unreachable_egress_to_bad_gateway_without_direct_fallback` |
-| 用量事件上报 | 中 | ✅ 幂等事件 | ❌ 缺口：broker 不可用行为无 E2E | 不适用 | 待核验：断连重连后事件是否补投 | `gate_publishes_idempotent_usage_events_for_relayed_requests` |
+| 可靠用量事件上报 | 中（外部副作用） | ✅ 原子落盘→QoS 1 投递，含 Provider 原生 token | ✅ broker 不可用仍服务；满盘丢新并计数 | 不适用（观测通道；数据面权限同鉴权行） | ✅ 重启重放保留 event_id，PUBACK 后删除 | `gate_publishes_idempotent_usage_events_for_relayed_requests`、`gate_replays_persisted_usage_after_restart_and_puback_removes_it`、`gate_drops_new_usage_when_the_outbox_is_full_but_keeps_serving` |
 | 授权刷新通知 | 中 | ✅ 通知触发重拉 | ⚠️ 旧/重放版本拒绝有单元测试（`src/gate/auth.rs`），缺进程级 E2E | 不适用（通知只触发受认证拉取） | ✅ 拉取失败保留旧快照（fail-closed 设计） | `gate_repolls_the_control_plane_when_mqtt_announces_a_newer_snapshot` |
 | 健康与就绪面 | 低 | ✅ | ✅ 无快照时不就绪 | 不适用（设计上无鉴权，靠网络隔离） | 不适用（只读） | `gate_starts_from_its_own_config_with_separate_api_and_health_listeners` |
 | 有界防护 | 中 | ✅ 正常请求不受限 | ✅ 慢头超时、并发上限 | 不适用 | 不适用（保护本身即失败路径） | `gate_bounds_slow_request_heads_and_in_flight_requests` |
@@ -191,8 +197,6 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 
 缺口最低期望：
 
-- 用量事件失败路径：broker 不可用时数据面必须继续服务，
-  恢复后补投或产生可观测的丢弃计数。
 - 授权通知失败路径：进程级验证旧版本/非法快照通知不导致状态回退
   （单元层已覆盖版本单调性）。
 - 停机排空：验证超过 `grace_period` 后进程仍有界退出。
@@ -202,7 +206,6 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 | 一级功能 | 风险级别 | 状态 | 验收面来源 |
 | --- | --- | --- | --- |
 | dns-controller 节点发现与摘除 | 高 | ❌ 缺口（待实现） | 草案 §18.4 |
-| 磁盘 outbox 与 token 解析 | 中 | ❌ 缺口（待实现） | 草案 §18.3、§22.12 |
 | `/metrics` 端点 | 低 | ❌ 缺口（待定） | 草案 §18.3 |
 
 ## 维护规则

@@ -1,14 +1,14 @@
 # ScootGate 分布式模型路由与后端负载均衡开发草案
 
-- 状态：Partially Implemented（阶段 0–4 已落地，阶段 5 待实施）
-- 日期：2026-07-20（实施记录更新：2026-07-21）
+- 状态：Partially Implemented（阶段 0–5 已落地；dns-controller、`/metrics` 待实施）
+- 日期：2026-07-20（实施记录更新：2026-07-22）
 - 适用项目：ScootGate
 - 目标版本：首个支持分布式模型路由与内置负载均衡的版本
 - 本文性质：实现前设计基线 + 实施状态记录
 
 ## 0. 实施状态与冻结修订（2026-07-21）
 
-阶段 0 审计结论为 ACCEPT，以下冻结决策已随阶段 0–3 实现落地，
+阶段 0 审计结论为 ACCEPT，以下冻结决策已随阶段 0–5 实现落地，
 以此为准解读后文（后文原始设计描述不再逐句改写）：
 
 1. **配置模型一次性切换**：`[providers]` 已移除，替换为
@@ -28,11 +28,12 @@
 7. **熔断参数**：`half_open_max_requests` 固定为 1（单飞探活）；
    `max_pre_send_attempts` 上限 2。
 8. **用量事件 schema 2 已实施**（public_model/backend_id/send_state/
-   failure_stage 等字段），仍走内存队列；磁盘 outbox 属阶段 5。
+   charge_state/token usage/first_byte_ms 等字段），由有界磁盘 outbox
+   持久化后经 MQTT QoS 1 投递。
 9. **负载算法**：默认 `weighted_p2c`（EWMA 首字节 + 在途数），
    `weighted_random` 为可配置降级项。
 10. **暂缓项**（不在本次实现内，roadmap 已登记缺口）：dns-controller、
-    磁盘 outbox、`/metrics` 端点、用量 token 解析。
+    `/metrics` 端点。
 11. **阶段 4（snapshot 路由快照）已实施**（2026-07-21）：
     `[routing_source] mode = "snapshot"` 时本地 `[backends]`/`[models]`
     被禁止（严格互斥），路由数据由控制面版本化下发，schema=1、版本严格
@@ -42,9 +43,17 @@
     重拉；状态继承按 backend 身份（id/protocol/origin/credential/容量）
     不变时整体保留 EWMA、熔断与在途状态；控制面失联超过
     `max_stale_secs` 转 unready 但旧表继续服务。
+12. **阶段 5（非权威用量 outbox）已实施**（2026-07-22）：事件经有界
+    内存队列移交 MQTT plane，先以 0600 原子文件持久化，再单事件 QoS 1
+    投递，只有匹配 PUBACK 才删除；断线与重启保留稳定 `event_id` 重放。
+    `[usage]` 固定 schema 2、`mqtt_outbox`、`authoritative = false` 和
+    `drop_newest`，满盘或存储故障只丢新、累计计数并高优先级告警，
+    绝不阻断 Provider 数据面。健康面暴露积压数量、字节、最老年龄和
+    丢弃数。OpenAI 与 Anthropic 响应做 1 MiB 有界旁路解析，只记录
+    Provider 原生 token usage；缺失时为 `null`，禁止字节估算。
 
-验收证据：`tests/scootgate_integration.rs`（25 条进程级测试）与
-`src/gate/routing/` 单元测试；覆盖率 ≥ 80% 门禁。
+验收证据：`tests/scootgate_integration.rs`（27 条进程级测试）与
+`src/gate/routing/`、`src/gate/usage.rs` 单元测试；覆盖率 ≥ 80% 门禁。
 
 ## 1. 背景
 

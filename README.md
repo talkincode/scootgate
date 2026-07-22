@@ -36,6 +36,8 @@ cargo run --release -- --config scootgate.toml
   持有路由表且控制面未失联超过 `max_stale_secs`（过期只转 unready，
   旧表继续服务）。
 
+健康响应中的 `usage_outbox` 提供积压事件数、字节数、最老事件年龄和累计丢弃数。
+
 ## 配置模型
 
 完整示例见 [`scootgate.example.toml`](./scootgate.example.toml)。必填边界包括：
@@ -54,6 +56,10 @@ cargo run --release -- --config scootgate.toml
   （校验后原子替换、坏快照整体拒绝、版本严格单调、缓存供重启热加载），
   此时本地 `[backends]`/`[models]` 必须为空，凭据仍只在本地
   `[credentials]` 解析，控制面 token 经 `token_env` 环境变量提供；
+- `[usage]`（可选）：固定 schema 2 的非权威磁盘 outbox。事件落盘后才经
+  MQTT QoS 1 投递，PUBACK 后删除，重启按稳定 `event_id` 重放；磁盘达到
+  `max_outbox_bytes` 时按 `drop_newest` 丢新并计数，数据面继续服务。
+  token 字段只取 Provider 原生 usage，缺失时为 `null`，不按字节估算；
 - `[api]`（可选）：请求体上限与响应超时；
 - `[mqtt]`：用量上报（schema 2）、授权通知与路由快照通知通道。
 
@@ -76,9 +82,10 @@ docker run --rm \
 - [项目画像与方向（roadmap）](./docs/roadmap.md)：目标状态、非目标铁律、
   方向意图与**验收矩阵**（业务能力覆盖矩阵的唯一事实来源）。
 - [分布式模型路由与后端负载均衡开发草案](./docs/model-routing-load-balancing-draft.md)：
-  目标架构、配置模型、负载算法、故障边界、实施阶段与验收标准。阶段 0–4
+  目标架构、配置模型、负载算法、故障边界、实施阶段与验收标准。阶段 0–5
   （新配置模型、入口 TLS、模型路由、负载均衡、熔断与安全改选、snapshot
-  路由快照）已落地；dns-controller、磁盘 outbox 与 `/metrics` 仍为规划能力。
+  路由快照、可靠用量 outbox）已落地；dns-controller 与 `/metrics`
+  仍为规划能力。
 
 ## 质量与验收
 

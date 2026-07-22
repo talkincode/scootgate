@@ -697,6 +697,8 @@ struct GateOptions {
     /// `[backends]`/`[models]` block verbatim so tests can shape their own
     /// backend topology. Credentials may reference `OPENAI_KEY_ENV`.
     routing_toml: Option<String>,
+    /// When set, replaces the default per-test `[usage]` outbox block.
+    usage_toml: Option<String>,
     /// Terminate TLS natively on the API listener with the shared test
     /// certificate.
     tls: bool,
@@ -718,6 +720,7 @@ impl Default for GateOptions {
             anthropic_upstream: "http://127.0.0.1:1".to_string(),
             mqtt_broker: "127.0.0.1:1".to_string(),
             routing_toml: None,
+            usage_toml: None,
             tls: false,
         }
     }
@@ -895,6 +898,12 @@ targets = [{{ backend = "anthropic-primary", model = "claude-3-5-haiku-latest" }
             anthropic_upstream = options.anthropic_upstream,
         )
     });
+    let usage_toml = options.usage_toml.clone().unwrap_or_else(|| {
+        format!(
+            "[usage]\noutbox_path = \"{}\"\nflush_interval_ms = 10\n",
+            workdir.join("usage-outbox").display()
+        )
+    });
     std::fs::write(
         &config_path,
         format!(
@@ -926,6 +935,7 @@ username = "{EGRESS_USERNAME}"
 password = "{EGRESS_PASSWORD}"
 
 {routing_toml}
+{usage_toml}
 [mqtt]
 broker = "mqtt://{mqtt_broker}"
 
@@ -1500,7 +1510,20 @@ fn gate_publishes_idempotent_usage_events_for_relayed_requests() {
         assert_eq!(event["upstream_model"], "gpt-4o-mini", "upstream: {event}");
         assert_eq!(event["backend_id"], "openai-primary", "backend: {event}");
         assert_eq!(event["selection_attempts"], 1, "attempts: {event}");
-        assert_eq!(event["send_state"], "sent", "send state: {event}");
+        assert_eq!(
+            event["send_state"], "response_received",
+            "send state: {event}"
+        );
+        assert_eq!(
+            event["charge_state"], "provider_reported",
+            "charge state: {event}"
+        );
+        assert_eq!(event["prompt_tokens"], 3, "prompt tokens: {event}");
+        assert_eq!(event["completion_tokens"], 5, "completion tokens: {event}");
+        assert!(
+            event["first_byte_ms"].as_u64().is_some(),
+            "first-byte latency: {event}"
+        );
         assert!(
             event["routing_version"].as_u64().unwrap_or(0) > 0,
             "routing version: {event}"
@@ -1527,6 +1550,131 @@ fn gate_publishes_idempotent_usage_events_for_relayed_requests() {
         !raw.contains(PRIMARY_KEY),
         "usage event must never carry the raw API key: {raw}"
     );
+    poll_until("PUBACK removes delivered usage records", || {
+        let (_, body) = request(gate.health_addr, "/healthz")?;
+        let health: Value = serde_json::from_str(&body).ok()?;
+        (health["usage_outbox"]["pending_events"] == 0).then_some(())
+    });
+}
+
+fn usage_outbox_toml(path: &Path, max_bytes: u64) -> String {
+    format!(
+        "[usage]\noutbox_path = \"{}\"\nmax_outbox_bytes = {max_bytes}\nflush_interval_ms = 10\n",
+        path.display()
+    )
+}
+
+fn usage_outbox_files(path: &Path) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => panic!("read usage outbox {}: {error}", path.display()),
+    };
+    entries
+        .map(|entry| entry.expect("usage outbox entry").path())
+        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("json"))
+        .collect()
+}
+
+#[test]
+fn gate_replays_persisted_usage_after_restart_and_puback_removes_it() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-replay","usage":{"prompt_tokens":2,"completion_tokens":4}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let outbox_root = create_workdir();
+    let outbox_path = outbox_root.join("usage-outbox");
+    let usage_toml = usage_outbox_toml(&outbox_path, 64 * 1024);
+
+    let persisted_event_id = {
+        let gate = spawn_gate_with(GateOptions {
+            egress_addr: proxy.addr.to_string(),
+            openai_upstream: format!("http://{}", provider.addr),
+            usage_toml: Some(usage_toml.clone()),
+            ..GateOptions::default()
+        });
+        wait_for_response(gate.health_addr, "/readyz");
+        let (status, body) = post_chat(&gate, r#"{"model":"gpt-4o-mini","messages":[]}"#);
+        assert_eq!(
+            status, 200,
+            "broker outage must not block the data path: {body}"
+        );
+        let file = poll_until("usage event persists while MQTT is unavailable", || {
+            usage_outbox_files(&outbox_path).into_iter().next()
+        });
+        let persisted = std::fs::read(file).expect("read persisted usage event");
+        let persisted_text = String::from_utf8_lossy(&persisted);
+        assert!(
+            !persisted_text.contains(PRIMARY_KEY) && !persisted_text.contains("\"messages\""),
+            "outbox must not retain credentials or request bodies: {persisted_text}"
+        );
+        let event: Value = serde_json::from_slice(&persisted).expect("persisted usage JSON");
+        event["event_id"]
+            .as_str()
+            .expect("persisted event id")
+            .to_string()
+    };
+
+    let broker = spawn_mqtt_broker();
+    let gate = spawn_gate_with(GateOptions {
+        mqtt_broker: broker.addr.to_string(),
+        usage_toml: Some(usage_toml),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+    let replayed = poll_until("persisted usage event replays after restart", || {
+        broker
+            .published
+            .lock()
+            .expect("published")
+            .iter()
+            .find(|(topic, _)| topic == "scootgate/usage")
+            .cloned()
+    });
+    let replayed: Value = serde_json::from_slice(&replayed.1).expect("replayed usage JSON");
+    assert_eq!(
+        replayed["event_id"], persisted_event_id,
+        "replay must preserve the idempotency key"
+    );
+    poll_until("replayed record is removed only after PUBACK", || {
+        usage_outbox_files(&outbox_path).is_empty().then_some(())
+    });
+    drop(gate);
+    std::fs::remove_dir_all(outbox_root).expect("remove shared outbox directory");
+}
+
+#[test]
+fn gate_drops_new_usage_when_the_outbox_is_full_but_keeps_serving() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-full","usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let outbox_root = create_workdir();
+    let outbox_path = outbox_root.join("usage-outbox");
+    let gate = spawn_gate_with(GateOptions {
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        usage_toml: Some(usage_outbox_toml(&outbox_path, 1)),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let (status, body) = post_chat(&gate, r#"{"model":"gpt-4o-mini","messages":[]}"#);
+    assert_eq!(
+        status, 200,
+        "a full non-authoritative outbox must not fail provider traffic: {body}"
+    );
+    poll_until("outbox-full drop is observable", || {
+        let (_, body) = request(gate.health_addr, "/healthz")?;
+        let health: Value = serde_json::from_str(&body).ok()?;
+        (health["usage_outbox"]["dropped_events"].as_u64()? >= 1).then_some(())
+    });
+    assert!(
+        usage_outbox_files(&outbox_path).is_empty(),
+        "drop_newest must not exceed the configured disk bound"
+    );
+    drop(gate);
+    std::fs::remove_dir_all(outbox_root).expect("remove shared outbox directory");
 }
 
 #[test]

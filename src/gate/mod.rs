@@ -22,15 +22,17 @@ pub mod auth;
 pub mod egress;
 pub mod mqtt;
 pub mod routing;
+pub mod usage;
 
 use crate::io::IoStream;
 use api::ApiGateway;
 use auth::{AuthSyncer, Authorizer};
 use egress::EgressClient;
-use mqtt::{GateMqtt, UsageReporter};
+use mqtt::GateMqtt;
 use routing::config::{BackendConfig, CredentialConfig, ModelConfig, RoutingConfig};
 use routing::snapshot::{RoutingHandle, RoutingSourceConfig, RoutingSourceMode, RoutingSyncer};
 use routing::RoutingTable;
+use usage::{UsageConfig, UsageReporter, UsageStats};
 
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
 const MAX_CONFIGURED_CONCURRENCY: usize = 16_384;
@@ -57,6 +59,8 @@ pub struct ScootGateConfig {
     pub backends: HashMap<String, BackendConfig>,
     #[serde(default)]
     pub models: HashMap<String, ModelConfig>,
+    #[serde(default)]
+    pub usage: UsageConfig,
     pub mqtt: mqtt::GateMqttConfig,
     #[serde(default)]
     pub shutdown: ShutdownConfig,
@@ -110,6 +114,7 @@ impl ScootGateConfig {
                 routing::config::validate_routing_params(&self.credentials, &self.routing)?
             }
         }
+        self.usage.validate()?;
         if let Some(tls) = &self.server.tls {
             tls.validate()?;
         }
@@ -362,16 +367,19 @@ impl ScootGateService {
             .transpose()?;
         let mqtt = GateMqtt::connect(
             &config.mqtt,
+            &config.usage,
             &config.instance_id,
             authorizer.clone(),
             syncer.kick_handle(),
             routing_handle.clone(),
             routing_kick,
         )?;
+        let usage_stats = mqtt.usage_stats();
         let health = RuntimeHealth::new(
             config.instance_id.clone(),
             authorizer.clone(),
             routing_handle.clone(),
+            usage_stats,
         );
 
         info!(
@@ -482,6 +490,7 @@ pub struct RuntimeHealth {
     draining: AtomicBool,
     authorizer: Arc<Authorizer>,
     routing: Arc<RoutingHandle>,
+    usage_stats: UsageStats,
 }
 
 impl RuntimeHealth {
@@ -489,12 +498,14 @@ impl RuntimeHealth {
         instance_id: String,
         authorizer: Arc<Authorizer>,
         routing: Arc<RoutingHandle>,
+        usage_stats: UsageStats,
     ) -> Arc<Self> {
         Arc::new(RuntimeHealth {
             instance_id,
             draining: AtomicBool::new(false),
             authorizer,
             routing,
+            usage_stats,
         })
     }
 
@@ -506,6 +517,7 @@ impl RuntimeHealth {
         let draining = self.draining.load(Ordering::Acquire);
         let auth_snapshot_version = self.authorizer.version();
         let routing_ready = self.routing.ready();
+        let usage_outbox = self.usage_stats.snapshot();
         let ready = auth_snapshot_version > 0 && routing_ready && !draining;
         let status = if liveness {
             "alive"
@@ -524,6 +536,7 @@ impl RuntimeHealth {
             ready,
             auth_snapshot_version,
             routing_snapshot_version: self.routing.snapshot_version(),
+            usage_outbox,
         }
     }
 }
@@ -538,6 +551,7 @@ struct HealthSnapshot<'a> {
     auth_snapshot_version: u64,
     /// Control-plane routing snapshot version; 0 in static mode.
     routing_snapshot_version: u64,
+    usage_outbox: usage::UsageStatsSnapshot,
 }
 
 #[derive(Clone, Copy)]
@@ -922,6 +936,36 @@ targets = [{ backend = "b1", model = "gpt-real" }]
 broker = "mqtt://10.0.0.9:1883"
 "#,
                 "instance_id",
+            ),
+            (
+                "authoritative-usage",
+                r#"
+instance_id = "gate-1"
+[server]
+listen = "127.0.0.1:8081"
+[auth]
+snapshot_url = "https://cp.example.com/snapshot"
+token = "gate-token"
+[egress]
+kind = "http_connect"
+addr = "10.0.0.5:8080"
+username = "gate-egress"
+password = "secret"
+[credentials.main]
+env = "SCOOTGATE_TEST_OPENAI_KEY"
+[backends.b1]
+protocol = "openai_compatible"
+upstream = "https://api.openai.com"
+credential_ref = "main"
+[models.gpt]
+protocol = "openai_compatible"
+targets = [{ backend = "b1", model = "gpt-real" }]
+[usage]
+authoritative = true
+[mqtt]
+broker = "mqtt://10.0.0.9:1883"
+"#,
+                "authoritative",
             ),
             (
                 "shared-listener",

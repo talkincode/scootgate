@@ -136,20 +136,34 @@ backend = "anthropic-primary"
 model = "claude-3-5-haiku-latest"
 weight = 100
 
+# Non-authoritative usage observations. Every event is atomically persisted
+# before MQTT delivery and removed only after its QoS 1 PUBACK. Restart replay
+# keeps the event_id stable for control-plane deduplication. These fixed
+# schema/delivery/authority/full-policy values cannot be relaxed by config:
+# this channel is not a billing ledger. When the byte bound is full, the
+# newest event is dropped and counted while provider traffic continues.
+[usage]
+schema = 2
+delivery = "mqtt_outbox"
+authoritative = false
+outbox_path = "./data/usage-outbox"
+max_outbox_bytes = 1073741824
+flush_interval_ms = 500
+on_full = "drop_newest"
+
 # MQTT plane (required): idempotent usage events out on {topic_prefix}/usage,
-# authorization-sync notifications in on {topic_prefix}/auth/notify. Best
-# effort by design — a broker outage never blocks the data path (events are
-# queued in a bounded buffer and dropped on overflow), and notifications only
-# accelerate the [auth] poll: the versioned snapshot stays the sole source of
-# truth. Usage events carry key/tenant identifiers and byte counts only,
-# never raw API keys.
+# authorization notifications in on {topic_prefix}/auth/notify, and routing
+# notifications in on {topic_prefix}/routing/notify. A broker outage never
+# blocks the data path: usage stays in the bounded disk outbox and notification
+# polling remains the source of truth. Events may carry provider-reported token
+# counts, but never raw API keys, credentials, prompts, or response bodies.
 [mqtt]
 broker = "mqtt://10.0.0.6:1883"
 # username = ""
 # password = ""
 # topic_prefix = "scootgate"
 # client_id = "scootgate-dev-01"
-# queue_capacity = 1024
+# queue_capacity = 1024 # bounded request-to-outbox persistence queue
 
 [shutdown]
 grace_period_secs = 30

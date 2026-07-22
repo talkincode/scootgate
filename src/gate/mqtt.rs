@@ -9,13 +9,13 @@
 
 use super::auth::Authorizer;
 use super::routing::snapshot::RoutingHandle;
-use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS, Transport};
-use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use super::usage::{OutboxRecord, UsageConfig, UsageEvent, UsageOutbox, UsageReporter, UsageStats};
+use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, Transport};
+use serde::Deserialize;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch, Notify};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const MQTT_KEEP_ALIVE: Duration = Duration::from_secs(30);
 const MQTT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
@@ -127,151 +127,16 @@ fn parse_broker_url(broker: &str) -> anyhow::Result<(String, u16, bool)> {
     Ok((host.to_string(), port, tls))
 }
 
-/// One usage record per completed provider routing. Never carries the raw
-/// API key — only the snapshot identifiers the control plane already owns.
-#[derive(Debug, Serialize)]
-pub struct UsageEvent {
-    pub schema: u32,
-    pub event_id: String,
-    pub instance_id: String,
-    pub tenant_id: String,
-    pub key_id: String,
-    pub provider: &'static str,
-    pub path: String,
-    pub status: u16,
-    pub outcome: &'static str,
-    /// Public model name the client asked for; None before model parsing.
-    pub public_model: Option<String>,
-    /// Real upstream model the request was rewritten to.
-    pub upstream_model: Option<String>,
-    /// Backend that served (or last attempted) the request.
-    pub backend_id: Option<String>,
-    /// Selection attempts consumed, including the final one.
-    pub selection_attempts: u32,
-    /// Backends attempted, in order.
-    pub attempted_backend_ids: Vec<String>,
-    /// Where the request died: e.g. `egress_connect`, `provider_tls`,
-    /// `provider_write`, `response_head`, `response_head_timeout`.
-    pub failure_stage: Option<&'static str>,
-    /// `not_sent`, `definitely_not_sent`, `possibly_sent`, or `sent` —
-    /// billing-side disambiguation (draft §9.2).
-    pub send_state: &'static str,
-    /// Fingerprint of the routing table that made the decision.
-    pub routing_version: u64,
-    pub request_body_bytes: u64,
-    pub response_body_bytes: u64,
-    pub duration_ms: u64,
-    pub ts_unix_ms: u64,
-}
-
-/// Everything `serve` knows about one finished request; the reporter adds
-/// identity, ordering, and time.
-#[derive(Debug)]
-pub struct UsageSample {
-    pub tenant_id: String,
-    pub key_id: String,
-    pub provider: &'static str,
-    pub path: String,
-    pub status: u16,
-    pub outcome: &'static str,
-    pub public_model: Option<String>,
-    pub upstream_model: Option<String>,
-    pub backend_id: Option<String>,
-    pub selection_attempts: u32,
-    pub attempted_backend_ids: Vec<String>,
-    pub failure_stage: Option<&'static str>,
-    pub send_state: &'static str,
-    pub routing_version: u64,
-    pub request_body_bytes: u64,
-    pub response_body_bytes: u64,
-    pub duration_ms: u64,
-}
-
-/// Cheap-to-clone handle the request path uses to emit usage events.
-#[derive(Clone)]
-pub struct UsageReporter {
-    inner: Arc<ReporterInner>,
-}
-
-struct ReporterInner {
-    instance_id: String,
-    epoch_ns: u128,
-    sequence: AtomicU64,
-    dropped: AtomicU64,
-    queue: mpsc::Sender<UsageEvent>,
-}
-
-impl UsageReporter {
-    fn new(instance_id: String, queue: mpsc::Sender<UsageEvent>) -> Self {
-        let epoch_ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        UsageReporter {
-            inner: Arc::new(ReporterInner {
-                instance_id,
-                epoch_ns,
-                sequence: AtomicU64::new(0),
-                dropped: AtomicU64::new(0),
-                queue,
-            }),
-        }
-    }
-
-    /// A reporter whose queue is permanently closed; used by unit tests.
-    #[cfg(test)]
-    pub(crate) fn disabled() -> Self {
-        let (tx, _) = mpsc::channel(1);
-        UsageReporter::new("gate-test".to_string(), tx)
-    }
-
-    /// Queues one usage event. Best effort by design: a full or closed queue
-    /// drops the event with a warning instead of slowing the data path.
-    pub fn report(&self, sample: UsageSample) {
-        let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
-        let event = UsageEvent {
-            schema: 2,
-            event_id: format!(
-                "{}-{}-{}",
-                self.inner.instance_id, self.inner.epoch_ns, sequence
-            ),
-            instance_id: self.inner.instance_id.clone(),
-            tenant_id: sample.tenant_id,
-            key_id: sample.key_id,
-            provider: sample.provider,
-            path: sample.path,
-            status: sample.status,
-            outcome: sample.outcome,
-            public_model: sample.public_model,
-            upstream_model: sample.upstream_model,
-            backend_id: sample.backend_id,
-            selection_attempts: sample.selection_attempts,
-            attempted_backend_ids: sample.attempted_backend_ids,
-            failure_stage: sample.failure_stage,
-            send_state: sample.send_state,
-            routing_version: sample.routing_version,
-            request_body_bytes: sample.request_body_bytes,
-            response_body_bytes: sample.response_body_bytes,
-            duration_ms: sample.duration_ms,
-            ts_unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        };
-        if self.inner.queue.try_send(event).is_err() {
-            let dropped = self.inner.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            warn!(dropped, "gate usage event dropped: mqtt queue unavailable");
-        }
-    }
-}
-
 /// The running MQTT plane: an rumqttc event loop plus a publisher draining
-/// the bounded usage queue.
+/// the bounded persistence queue and acknowledged disk outbox.
 pub struct GateMqtt {
     reporter: UsageReporter,
     client: AsyncClient,
     eventloop: rumqttc::EventLoop,
     usage_rx: mpsc::Receiver<UsageEvent>,
+    usage_outbox: UsageOutbox,
+    usage_flush_interval: Duration,
+    usage_stats: UsageStats,
     usage_topic: String,
     notify_topic: String,
     routing_notify_topic: String,
@@ -284,6 +149,7 @@ pub struct GateMqtt {
 impl GateMqtt {
     pub fn connect(
         config: &GateMqttConfig,
+        usage_config: &UsageConfig,
         instance_id: &str,
         authorizer: Arc<Authorizer>,
         kick: Arc<Notify>,
@@ -303,12 +169,31 @@ impl GateMqtt {
             options.set_credentials(config.username.trim(), config.password.clone());
         }
         let (client, eventloop) = AsyncClient::new(options, 64);
-        let (usage_tx, usage_rx) = mpsc::channel(config.queue_capacity);
+        let usage_stats = UsageStats::default();
+        let usage_outbox = match UsageOutbox::open(usage_config, usage_stats.clone()) {
+            Ok(outbox) => outbox,
+            Err(error) => {
+                error!(
+                    %error,
+                    path = %usage_config.outbox_path,
+                    "usage outbox unavailable; usage events will be dropped"
+                );
+                UsageOutbox::disabled(usage_config, usage_stats.clone())
+            }
+        };
+        let (reporter, usage_rx) = UsageReporter::channel(
+            instance_id.to_string(),
+            config.queue_capacity,
+            usage_stats.clone(),
+        );
         Ok(GateMqtt {
-            reporter: UsageReporter::new(instance_id.to_string(), usage_tx),
+            reporter,
             client,
             eventloop,
             usage_rx,
+            usage_outbox,
+            usage_flush_interval: usage_config.flush_interval(),
+            usage_stats,
             usage_topic: config.usage_topic(),
             notify_topic: config.notify_topic(),
             routing_notify_topic: config.routing_notify_topic(),
@@ -323,14 +208,21 @@ impl GateMqtt {
         self.reporter.clone()
     }
 
-    /// Runs the MQTT plane until shutdown. Connection errors back off and
-    /// retry forever: this plane is an accelerator, never a dependency.
+    pub fn usage_stats(&self) -> UsageStats {
+        self.usage_stats.clone()
+    }
+
+    /// Runs the MQTT plane until shutdown. Every event is persisted before it
+    /// can be published and removed only after its QoS 1 PUBACK.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let GateMqtt {
             reporter: _,
             client,
             mut eventloop,
             mut usage_rx,
+            mut usage_outbox,
+            usage_flush_interval,
+            usage_stats: _,
             usage_topic,
             notify_topic,
             routing_notify_topic,
@@ -339,77 +231,151 @@ impl GateMqtt {
             routing,
             routing_kick,
         } = self;
-
-        let publisher_client = client.clone();
-        let publisher_topic = usage_topic.clone();
-        let mut publisher_shutdown = shutdown.clone();
-        let publisher = tokio::spawn(async move {
-            loop {
-                let event = tokio::select! {
-                    _ = crate::lifecycle::shutdown_requested(&mut publisher_shutdown) => return,
-                    event = usage_rx.recv() => match event {
-                        Some(event) => event,
-                        None => return,
-                    },
-                };
-                let payload = match serde_json::to_vec(&event) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        warn!(%error, "gate usage event serialization failed");
-                        continue;
-                    }
-                };
-                // AtLeastOnce + unique event_id: the control plane
-                // deduplicates, so retransmission can never double-bill.
-                if let Err(error) = publisher_client
-                    .publish(&publisher_topic, QoS::AtLeastOnce, false, payload)
-                    .await
-                {
-                    debug!(%error, "gate usage publish enqueue failed");
-                }
-            }
-        });
-
+        let mut connected = false;
+        let mut usage_queue_open = true;
+        let mut inflight: Option<InflightUsage> = None;
+        let mut flush = tokio::time::interval(usage_flush_interval);
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let event = tokio::select! {
+            tokio::select! {
                 _ = crate::lifecycle::shutdown_requested(&mut shutdown) => break,
-                event = eventloop.poll() => event,
-            };
-            match event {
-                Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                    info!(topic = %notify_topic, routing_topic = %routing_notify_topic, "gate mqtt connected");
-                    // (Re)subscribe on every session: clean sessions do not
-                    // persist subscriptions across reconnects.
-                    if let Err(error) = client.subscribe(&notify_topic, QoS::AtLeastOnce).await {
-                        warn!(%error, "gate mqtt subscribe enqueue failed");
-                    }
-                    if let Err(error) = client
-                        .subscribe(&routing_notify_topic, QoS::AtLeastOnce)
-                        .await
-                    {
-                        warn!(%error, "gate mqtt routing subscribe enqueue failed");
+                event = usage_rx.recv(), if usage_queue_open => {
+                    match event {
+                        Some(event) => {
+                            usage_outbox.append(&event);
+                        }
+                        None => usage_queue_open = false,
                     }
                 }
-                Ok(Event::Incoming(Incoming::Publish(publish))) => {
-                    if publish.topic == notify_topic {
-                        handle_auth_notify(&publish.payload, &authorizer, &kick);
-                    } else if publish.topic == routing_notify_topic {
-                        handle_routing_notify(&publish.payload, &routing, &routing_kick);
+                _ = flush.tick() => {
+                    if connected {
+                        start_usage_publish(
+                            &client,
+                            &usage_topic,
+                            &usage_outbox,
+                            &mut inflight,
+                        )
+                        .await;
                     }
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    debug!(%error, "gate mqtt connection error; backing off");
-                    tokio::select! {
-                        _ = crate::lifecycle::shutdown_requested(&mut shutdown) => break,
-                        _ = tokio::time::sleep(MQTT_ERROR_BACKOFF) => {}
+                event = eventloop.poll() => {
+                    match event {
+                        Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                            connected = true;
+                            info!(
+                                topic = %notify_topic,
+                                routing_topic = %routing_notify_topic,
+                                "gate mqtt connected"
+                            );
+                            // Clean sessions require subscriptions after every
+                            // reconnect. The eventloop itself retransmits any
+                            // unacknowledged QoS 1 usage publish.
+                            if let Err(error) =
+                                client.subscribe(&notify_topic, QoS::AtLeastOnce).await
+                            {
+                                warn!(%error, "gate mqtt subscribe enqueue failed");
+                            }
+                            if let Err(error) = client
+                                .subscribe(&routing_notify_topic, QoS::AtLeastOnce)
+                                .await
+                            {
+                                warn!(%error, "gate mqtt routing subscribe enqueue failed");
+                            }
+                            start_usage_publish(
+                                &client,
+                                &usage_topic,
+                                &usage_outbox,
+                                &mut inflight,
+                            )
+                            .await;
+                        }
+                        Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                            if publish.topic == notify_topic {
+                                handle_auth_notify(&publish.payload, &authorizer, &kick);
+                            } else if publish.topic == routing_notify_topic {
+                                handle_routing_notify(
+                                    &publish.payload,
+                                    &routing,
+                                    &routing_kick,
+                                );
+                            }
+                        }
+                        Ok(Event::Outgoing(Outgoing::Publish(packet_id))) => {
+                            if let Some(inflight) = inflight.as_mut() {
+                                inflight.packet_id = Some(packet_id);
+                            }
+                        }
+                        Ok(Event::Incoming(Incoming::PubAck(ack))) => {
+                            let acknowledged = inflight
+                                .as_ref()
+                                .is_some_and(|item| item.packet_id == Some(ack.pkid));
+                            if acknowledged {
+                                let item = inflight.take().expect("checked inflight");
+                                if let Err(error) = usage_outbox.acknowledge(&item.record) {
+                                    warn!(
+                                        %error,
+                                        event_id = %item.record.event_id,
+                                        "usage outbox acknowledgement could not be committed"
+                                    );
+                                }
+                                start_usage_publish(
+                                    &client,
+                                    &usage_topic,
+                                    &usage_outbox,
+                                    &mut inflight,
+                                )
+                                .await;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            connected = false;
+                            debug!(%error, "gate mqtt connection error; backing off");
+                            tokio::select! {
+                                _ = crate::lifecycle::shutdown_requested(&mut shutdown) => break,
+                                _ = tokio::time::sleep(MQTT_ERROR_BACKOFF) => {}
+                            }
+                        }
                     }
                 }
             }
         }
-        publisher.abort();
-        let _ = publisher.await;
         info!("scootgate mqtt plane stopped");
+    }
+}
+
+struct InflightUsage {
+    record: OutboxRecord,
+    packet_id: Option<u16>,
+}
+
+async fn start_usage_publish(
+    client: &AsyncClient,
+    topic: &str,
+    outbox: &UsageOutbox,
+    inflight: &mut Option<InflightUsage>,
+) {
+    if inflight.is_some() {
+        return;
+    }
+    let Some(record) = outbox.front().cloned() else {
+        return;
+    };
+    // AtLeastOnce + stable event_id: reconnects and process restarts may
+    // duplicate delivery, but the control plane can safely deduplicate it.
+    match client
+        .publish(topic, QoS::AtLeastOnce, false, record.payload.clone())
+        .await
+    {
+        Ok(()) => {
+            *inflight = Some(InflightUsage {
+                record,
+                packet_id: None,
+            });
+        }
+        Err(error) => {
+            debug!(%error, "gate usage publish enqueue failed");
+        }
     }
 }
 
@@ -474,6 +440,7 @@ fn handle_routing_notify(payload: &[u8], routing: &RoutingHandle, kick: &Notify)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::usage::{TokenUsage, UsageSample};
 
     fn config(broker: &str) -> GateMqttConfig {
         GateMqttConfig {
@@ -522,8 +489,8 @@ mod tests {
 
     #[test]
     fn usage_events_carry_unique_ids_and_never_the_raw_key() {
-        let (tx, mut rx) = mpsc::channel(4);
-        let reporter = UsageReporter::new("gate-unit".to_string(), tx);
+        let stats = UsageStats::default();
+        let (reporter, mut rx) = UsageReporter::channel("gate-unit".to_string(), 4, stats.clone());
         for _ in 0..2 {
             reporter.report(UsageSample {
                 tenant_id: "tenant-unit".to_string(),
@@ -538,10 +505,15 @@ mod tests {
                 selection_attempts: 1,
                 attempted_backend_ids: vec!["b1".to_string()],
                 failure_stage: None,
-                send_state: "sent",
+                send_state: "response_received",
                 routing_version: 42,
+                token_usage: Some(TokenUsage {
+                    prompt_tokens: Some(3),
+                    completion_tokens: Some(5),
+                }),
                 request_body_bytes: 10,
                 response_body_bytes: 20,
+                first_byte_ms: Some(2),
                 duration_ms: 5,
             });
         }
@@ -550,7 +522,11 @@ mod tests {
         assert_ne!(first.event_id, second.event_id);
         assert_eq!(first.schema, 2);
         assert_eq!(first.outcome, "relayed");
-        assert_eq!(first.send_state, "sent");
+        assert_eq!(first.send_state, "response_received");
+        assert_eq!(first.charge_state, "provider_reported");
+        assert_eq!(first.prompt_tokens, Some(3));
+        assert_eq!(first.completion_tokens, Some(5));
+        assert_eq!(first.first_byte_ms, Some(2));
         assert_eq!(first.backend_id.as_deref(), Some("b1"));
         assert_eq!(first.routing_version, 42);
         let json = serde_json::to_string(&first).expect("serialize");
@@ -559,8 +535,8 @@ mod tests {
 
     #[test]
     fn a_full_queue_drops_events_instead_of_blocking() {
-        let (tx, _rx) = mpsc::channel(1);
-        let reporter = UsageReporter::new("gate-unit".to_string(), tx);
+        let stats = UsageStats::default();
+        let (reporter, _rx) = UsageReporter::channel("gate-unit".to_string(), 1, stats.clone());
         for _ in 0..3 {
             reporter.report(UsageSample {
                 tenant_id: "t".to_string(),
@@ -577,12 +553,14 @@ mod tests {
                 failure_stage: None,
                 send_state: "not_sent",
                 routing_version: 0,
+                token_usage: None,
                 request_body_bytes: 0,
                 response_body_bytes: 0,
+                first_byte_ms: None,
                 duration_ms: 0,
             });
         }
-        assert_eq!(reporter.inner.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.snapshot().dropped_events, 2);
     }
 
     #[tokio::test]
