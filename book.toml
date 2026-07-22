@@ -1,6 +1,6 @@
 [book]
 authors = ["ScootGate Contributors"]
-description = "ScootGate project documentation"
+description = "ScootGate 功能手册与协议规范"
 language = "zh-CN"
 src = "docs"
 title = "ScootGate"

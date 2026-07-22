@@ -77,10 +77,14 @@ docker run --rm \
 
 容器以无特权 `scootgate` 用户运行，运行时缓存目录为 `/app/data`。
 
-## 路线图与开发草案
+## 文档
 
-- [在线文档（mdBook）](https://scootship.github.io/scootgate/)：生产最佳实践、
-  static／snapshot 完整部署场景与设计文档；由 `main` 分支自动发布。
+- [在线文档（mdBook）](https://scootship.github.io/scootgate/)：软件功能手册、
+  客户端／控制面／MQTT／健康协议规范，以及 static／snapshot 完整部署场景；
+  由 `main` 分支自动发布。
+
+## 工程资料
+
 - [项目画像与方向（roadmap）](./docs/roadmap.md)：目标状态、非目标铁律、
   方向意图与**验收矩阵**（业务能力覆盖矩阵的唯一事实来源）。
 - [分布式模型路由与后端负载均衡开发草案](./docs/model-routing-load-balancing-draft.md)：
