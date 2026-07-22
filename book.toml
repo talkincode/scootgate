@@ -1,0 +1,21 @@
+[book]
+authors = ["ScootGate Contributors"]
+description = "ScootGate project documentation"
+language = "zh-CN"
+src = "docs"
+title = "ScootGate"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "light"
+edit-url-template = "https://github.com/scootship/scootgate/edit/main/docs/{path}"
+git-repository-url = "https://github.com/scootship/scootgate"
+preferred-dark-theme = "ayu"
+site-url = "/scootgate/"
+
+[output.html.fold]
+enable = true
+level = 0

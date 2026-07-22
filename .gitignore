@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target
+/book
 
 # Local runtime state and secret-bearing configuration
 /data

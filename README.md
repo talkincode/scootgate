@@ -79,6 +79,8 @@ docker run --rm \
 
 ## 路线图与开发草案
 
+- [在线文档（mdBook）](https://scootship.github.io/scootgate/)：由 `main`
+  分支的 GitHub Pages 工作流自动发布。
 - [项目画像与方向（roadmap）](./docs/roadmap.md)：目标状态、非目标铁律、
   方向意图与**验收矩阵**（业务能力覆盖矩阵的唯一事实来源）。
 - [分布式模型路由与后端负载均衡开发草案](./docs/model-routing-load-balancing-draft.md)：
