@@ -21,6 +21,7 @@ pub mod api;
 pub mod auth;
 pub mod egress;
 pub mod mqtt;
+mod responses_adapter;
 pub mod routing;
 pub mod usage;
 

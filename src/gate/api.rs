@@ -1,11 +1,11 @@
 //! AI Provider API ingress with model routing and bounded streaming.
 //!
-//! The ScootGate exposes three surfaces: `POST /v1/chat/completions`
-//! (OpenAI-compatible), `POST /v1/messages` (Anthropic Messages), and
-//! `GET /v1/models` (public model listing). Requests are authorized upstream
-//! of this module, bodies are read with an explicit size bound, the public
-//! `model` is resolved through the routing table (weighted P2C with circuit
-//! breaking), and the provider hop always goes through the mandatory
+//! The ScootGate exposes `POST /v1/chat/completions` (OpenAI-compatible),
+//! `POST /v1/messages` (Anthropic Messages), `GET /v1/models` (public model
+//! listing), and an opt-in `POST /v1/responses` adapter. Requests are authorized
+//! upstream of this module, bodies are read with an explicit size bound, the
+//! public `model` is resolved through the routing table (weighted P2C with
+//! circuit breaking), and the provider hop always goes through the mandatory
 //! `[egress]` tunnel.
 //!
 //! Retry discipline (draft §9.2): a request may be re-selected onto a
@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 
 use super::auth::AuthorizedKey;
 use super::egress::EgressClient;
+use super::responses_adapter::{self, ResponseContext};
 use super::routing::config::ProviderProtocol;
 use super::routing::snapshot::RoutingHandle;
 use super::routing::{RequiredCapabilities, RoutingTable, SelectError, Selection};
@@ -59,6 +60,9 @@ pub struct ApiConfig {
     pub response_head_timeout_ms: u64,
     /// Max quiet time between provider body bytes once streaming started.
     pub stream_idle_timeout_ms: u64,
+    /// Explicitly expose `/v1/responses` by adapting it to an upstream
+    /// OpenAI-compatible Chat Completions backend.
+    pub responses_to_chat_completions: bool,
 }
 
 impl Default for ApiConfig {
@@ -67,6 +71,7 @@ impl Default for ApiConfig {
             max_request_body_bytes: 1024 * 1024,
             response_head_timeout_ms: 30_000,
             stream_idle_timeout_ms: 300_000,
+            responses_to_chat_completions: false,
         }
     }
 }
@@ -90,19 +95,27 @@ impl ApiConfig {
 }
 
 /// Routing decision for one request line.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     ChatCompletions,
+    Responses,
     Messages,
     Models,
     MethodNotAllowed,
     NotFound,
 }
 
+enum ResponsesStreamRelay {
+    Relayed(u64),
+    Rejected(u64),
+}
+
 fn route(method: &str, path: &str) -> Route {
     match path {
         "/v1/chat/completions" if method.eq_ignore_ascii_case("POST") => Route::ChatCompletions,
         "/v1/chat/completions" => Route::MethodNotAllowed,
+        "/v1/responses" if method.eq_ignore_ascii_case("POST") => Route::Responses,
+        "/v1/responses" => Route::MethodNotAllowed,
         "/v1/messages" if method.eq_ignore_ascii_case("POST") => Route::Messages,
         "/v1/messages" => Route::MethodNotAllowed,
         "/v1/models" if method.eq_ignore_ascii_case("GET") => Route::Models,
@@ -120,6 +133,7 @@ pub struct ApiGateway {
     max_request_body_bytes: usize,
     response_head_timeout: Duration,
     stream_idle_timeout: Duration,
+    responses_to_chat_completions: bool,
 }
 
 /// One authorized request as handed over by the listener: the parsed head,
@@ -128,6 +142,184 @@ pub struct AcceptedRequest<'a> {
     pub head: &'a str,
     pub remainder: Vec<u8>,
     pub key: AuthorizedKey,
+}
+
+#[derive(Clone, Copy)]
+enum ProviderBodyFraming {
+    ContentLength(usize),
+    Chunked { chunk_size: Option<usize> },
+    UntilEof,
+}
+
+struct ProviderBodyReader {
+    upstream: Box<dyn IoStream>,
+    buffer: Vec<u8>,
+    framing: ProviderBodyFraming,
+    idle_timeout: Duration,
+    done: bool,
+}
+
+impl ProviderBodyReader {
+    fn new(
+        upstream: Box<dyn IoStream>,
+        response_head: &str,
+        early_body: Vec<u8>,
+        idle_timeout: Duration,
+    ) -> io::Result<Self> {
+        let transfer_encoding = header_value(response_head, "transfer-encoding");
+        let content_length = header_value(response_head, "content-length");
+        if transfer_encoding.is_some() && content_length.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "provider response has ambiguous body framing",
+            ));
+        }
+        let framing = if transfer_encoding.is_some_and(|value| {
+            value
+                .split(',')
+                .any(|coding| coding.trim().eq_ignore_ascii_case("chunked"))
+        }) {
+            ProviderBodyFraming::Chunked { chunk_size: None }
+        } else if let Some(value) = content_length {
+            let length = value.parse::<usize>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
+            })?;
+            if early_body.len() > length {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "provider sent bytes beyond content-length",
+                ));
+            }
+            ProviderBodyFraming::ContentLength(length)
+        } else {
+            ProviderBodyFraming::UntilEof
+        };
+        Ok(Self {
+            upstream,
+            buffer: early_body,
+            framing,
+            idle_timeout,
+            done: false,
+        })
+    }
+
+    async fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.done {
+            return Ok(None);
+        }
+        loop {
+            match self.framing {
+                ProviderBodyFraming::ContentLength(remaining) => {
+                    if remaining == 0 {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                    if self.buffer.is_empty() && !self.read_more().await? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "provider response ended before content-length",
+                        ));
+                    }
+                    let length = self.buffer.len().min(remaining);
+                    let data: Vec<u8> = self.buffer.drain(..length).collect();
+                    self.framing = ProviderBodyFraming::ContentLength(remaining - length);
+                    return Ok(Some(data));
+                }
+                ProviderBodyFraming::UntilEof => {
+                    if !self.buffer.is_empty() {
+                        return Ok(Some(std::mem::take(&mut self.buffer)));
+                    }
+                    if !self.read_more().await? {
+                        self.done = true;
+                        return Ok(None);
+                    }
+                }
+                ProviderBodyFraming::Chunked { chunk_size } => {
+                    let size = if let Some(size) = chunk_size {
+                        size
+                    } else {
+                        let Some(line_end) =
+                            self.buffer.windows(2).position(|window| window == b"\r\n")
+                        else {
+                            if !self.read_more().await? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "provider chunk size is incomplete",
+                                ));
+                            }
+                            continue;
+                        };
+                        let line = std::str::from_utf8(&self.buffer[..line_end]).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "provider chunk size is not ASCII",
+                            )
+                        })?;
+                        let size = usize::from_str_radix(
+                            line.split(';').next().unwrap_or_default().trim(),
+                            16,
+                        )
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "provider chunk size is invalid",
+                            )
+                        })?;
+                        self.buffer.drain(..line_end + 2);
+                        if size == 0 {
+                            self.done = true;
+                            return Ok(None);
+                        }
+                        self.framing = ProviderBodyFraming::Chunked {
+                            chunk_size: Some(size),
+                        };
+                        size
+                    };
+                    if self.buffer.len() < size.saturating_add(2) {
+                        if !self.read_more().await? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "provider chunk body is incomplete",
+                            ));
+                        }
+                        continue;
+                    }
+                    if &self.buffer[size..size + 2] != b"\r\n" {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "provider chunk has invalid terminator",
+                        ));
+                    }
+                    let data: Vec<u8> = self.buffer.drain(..size).collect();
+                    self.buffer.drain(..2);
+                    self.framing = ProviderBodyFraming::Chunked { chunk_size: None };
+                    return Ok(Some(data));
+                }
+            }
+        }
+    }
+
+    async fn read_more(&mut self) -> io::Result<bool> {
+        const MAX_ENCODED_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+        let mut bytes = [0u8; 16 * 1024];
+        let read = tokio::time::timeout(self.idle_timeout, self.upstream.read(&mut bytes))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "provider response timed out")
+            })??;
+        if read == 0 {
+            return Ok(false);
+        }
+        if self.buffer.len().saturating_add(read) > MAX_ENCODED_BUFFER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "provider response framing buffer exceeded",
+            ));
+        }
+        self.buffer.extend_from_slice(&bytes[..read]);
+        Ok(true)
+    }
 }
 
 /// Where an attempt died and whether any request byte may have left.
@@ -148,6 +340,7 @@ impl ApiGateway {
             max_request_body_bytes: config.max_request_body_bytes,
             response_head_timeout: Duration::from_millis(config.response_head_timeout_ms),
             stream_idle_timeout: Duration::from_millis(config.stream_idle_timeout_ms),
+            responses_to_chat_completions: config.responses_to_chat_completions,
         })
     }
 
@@ -181,8 +374,12 @@ impl ApiGateway {
             .await;
         };
         let (method, path) = parse_request_line(head);
-        let protocol = match route(method, path) {
-            Route::ChatCompletions => ProviderProtocol::OpenaiCompatible,
+        let request_route = route(method, path);
+        if request_route == Route::Responses && !self.responses_to_chat_completions {
+            return respond_json(&mut stream, 404, "Not Found", br#"{"status":"not_found"}"#).await;
+        }
+        let protocol = match request_route {
+            Route::ChatCompletions | Route::Responses => ProviderProtocol::OpenaiCompatible,
             Route::Messages => ProviderProtocol::AnthropicMessages,
             Route::Models => {
                 return self.serve_models(&mut stream, &table).await;
@@ -249,7 +446,31 @@ impl ApiGateway {
             return respond_json(&mut stream, 400, "Bad Request", &body).await;
         };
         let public_model = public_model.to_string();
-        let required = required_capabilities(&parsed);
+        let (provider_template, response_context) = if request_route == Route::Responses {
+            match responses_adapter::to_chat_request(&parsed, &public_model) {
+                Ok((request, context)) => (request, Some(context)),
+                Err(error) => {
+                    reporter.report(usage.rejected(
+                        400,
+                        "invalid_request",
+                        Some(public_model.clone()),
+                    ));
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "error": {
+                            "message": error.message,
+                            "type": "invalid_request_error",
+                            "param": error.param,
+                            "code": "unsupported_parameter",
+                        }
+                    }))
+                    .unwrap_or_else(|_| br#"{"status":"bad_request"}"#.to_vec());
+                    return respond_json(&mut stream, 400, "Bad Request", &body).await;
+                }
+            }
+        } else {
+            (parsed.clone(), None)
+        };
+        let required = required_capabilities(&provider_template);
 
         debug!(
             protocol = protocol.label(),
@@ -327,11 +548,23 @@ impl ApiGateway {
             let backend_id = selection.target.backend.id.clone();
             let upstream_model = selection.target.upstream_model.clone();
             attempted.push(backend_id.clone());
-            let provider_body = rewrite_model(&parsed, &upstream_model);
+            let provider_body = rewrite_model(&provider_template, &upstream_model);
+            let provider_path = if request_route == Route::Responses {
+                "/v1/chat/completions"
+            } else {
+                path
+            };
 
             let attempt_started = Instant::now();
             match self
-                .attempt(egress, &selection, path, head, &provider_body, deadline)
+                .attempt(
+                    egress,
+                    &selection,
+                    provider_path,
+                    head,
+                    &provider_body,
+                    deadline,
+                )
                 .await
             {
                 Ok((upstream, response_head, early_body)) => {
@@ -388,8 +621,144 @@ impl ApiGateway {
                         backend.circuit.on_success(now);
                     }
 
-                    let client_head = filter_response_head(&response_head);
                     let mut token_capture = ProviderUsageCapture::new(protocol);
+                    if (200..300).contains(&provider_status) {
+                        if let Some(context) = response_context.as_ref() {
+                            if context.stream {
+                                let relayed = self
+                                    .relay_responses_stream(
+                                        stream,
+                                        upstream,
+                                        &response_head,
+                                        early_body,
+                                        context,
+                                        &mut token_capture,
+                                    )
+                                    .await;
+                                let (result, mut sample, response_body_bytes) = match relayed {
+                                    Ok(ResponsesStreamRelay::Relayed(bytes)) => {
+                                        let mut sample = usage.failed(
+                                            200,
+                                            "relayed",
+                                            &public_model,
+                                            Some(upstream_model),
+                                            attempted,
+                                            "adapter_stream",
+                                            "response_received",
+                                        );
+                                        sample.failure_stage = None;
+                                        (Ok(()), sample, bytes)
+                                    }
+                                    Ok(ResponsesStreamRelay::Rejected(bytes)) => (
+                                        Ok(()),
+                                        usage.failed(
+                                            502,
+                                            "bad_gateway",
+                                            &public_model,
+                                            Some(upstream_model),
+                                            attempted,
+                                            "adapter_stream_preflight",
+                                            "response_received",
+                                        ),
+                                        bytes,
+                                    ),
+                                    Err(error) => (
+                                        Err(error),
+                                        usage.failed(
+                                            200,
+                                            "stream_error",
+                                            &public_model,
+                                            Some(upstream_model),
+                                            attempted,
+                                            "adapter_stream",
+                                            "response_received",
+                                        ),
+                                        0,
+                                    ),
+                                };
+                                if result.is_ok() && sample.status == 200 {
+                                    sample.failure_stage = None;
+                                }
+                                sample.response_body_bytes = response_body_bytes;
+                                sample.token_usage = token_capture.finish();
+                                sample.first_byte_ms = Some(first_byte_ms);
+                                reporter.report(sample);
+                                return result;
+                            }
+                            let provider_body = match self
+                                .read_buffered_provider_body(upstream, &response_head, early_body)
+                                .await
+                            {
+                                Ok(body) => body,
+                                Err(_) => {
+                                    let mut sample = usage.failed(
+                                        502,
+                                        "bad_gateway",
+                                        &public_model,
+                                        Some(upstream_model),
+                                        attempted,
+                                        "adapter_response_body",
+                                        "response_received",
+                                    );
+                                    sample.first_byte_ms = Some(first_byte_ms);
+                                    reporter.report(sample);
+                                    return respond_json(
+                                        &mut stream,
+                                        502,
+                                        "Bad Gateway",
+                                        br#"{"status":"bad_gateway"}"#,
+                                    )
+                                    .await;
+                                }
+                            };
+                            token_capture.observe(&provider_body);
+                            let client_body = match responses_adapter::from_chat_response(
+                                &provider_body,
+                                context,
+                            ) {
+                                Ok(body) => body,
+                                Err(_) => {
+                                    let mut sample = usage.failed(
+                                        502,
+                                        "bad_gateway",
+                                        &public_model,
+                                        Some(upstream_model),
+                                        attempted,
+                                        "adapter_response_conversion",
+                                        "response_received",
+                                    );
+                                    sample.response_body_bytes = provider_body.len() as u64;
+                                    sample.token_usage = token_capture.finish();
+                                    sample.first_byte_ms = Some(first_byte_ms);
+                                    reporter.report(sample);
+                                    return respond_json(
+                                        &mut stream,
+                                        502,
+                                        "Bad Gateway",
+                                        br#"{"status":"bad_gateway"}"#,
+                                    )
+                                    .await;
+                                }
+                            };
+                            let result = respond_json(&mut stream, 200, "OK", &client_body).await;
+                            let mut sample = usage.failed(
+                                200,
+                                "relayed",
+                                &public_model,
+                                Some(upstream_model),
+                                attempted,
+                                "",
+                                "response_received",
+                            );
+                            sample.failure_stage = None;
+                            sample.response_body_bytes = client_body.len() as u64;
+                            sample.token_usage = token_capture.finish();
+                            sample.first_byte_ms = Some(first_byte_ms);
+                            reporter.report(sample);
+                            return result;
+                        }
+                    }
+                    let client_head = filter_response_head(&response_head);
                     token_capture.observe(&early_body);
                     stream.write_all(client_head.as_bytes()).await?;
                     if !early_body.is_empty() {
@@ -694,6 +1063,148 @@ impl ApiGateway {
                 reason: "Bad Request",
                 body: br#"{"status":"bad_request"}"#,
             }),
+        }
+    }
+
+    async fn read_buffered_provider_body(
+        &self,
+        upstream: Box<dyn IoStream>,
+        response_head: &str,
+        early_body: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+        let mut reader = ProviderBodyReader::new(
+            upstream,
+            response_head,
+            early_body,
+            self.stream_idle_timeout,
+        )?;
+        let mut body = Vec::new();
+        while let Some(chunk) = reader.next_chunk().await? {
+            if body.len().saturating_add(chunk.len()) > MAX_BUFFERED_RESPONSE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "provider response exceeds adapter buffer",
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    async fn relay_responses_stream(
+        &self,
+        mut stream: Box<dyn IoStream>,
+        upstream: Box<dyn IoStream>,
+        response_head: &str,
+        early_body: Vec<u8>,
+        context: &ResponseContext,
+        token_capture: &mut ProviderUsageCapture,
+    ) -> io::Result<ResponsesStreamRelay> {
+        let mut provider = ProviderBodyReader::new(
+            upstream,
+            response_head,
+            early_body,
+            self.stream_idle_timeout,
+        )?;
+        let mut adapter = responses_adapter::StreamAdapter::new(context);
+        let mut client_probe = [0u8; 512];
+
+        let initial_events = loop {
+            tokio::select! {
+                next = provider.next_chunk() => {
+                    let chunk = match next {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => {
+                            match adapter.finish() {
+                                Ok(events) if !events.is_empty() => break events,
+                                Ok(_) | Err(_) => {
+                                    return reject_uncommitted_responses_stream(&mut stream).await;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            return reject_uncommitted_responses_stream(&mut stream).await;
+                        }
+                    };
+                    token_capture.observe(&chunk);
+                    match adapter.push(&chunk) {
+                        Ok(events) if events.is_empty() => {}
+                        Ok(events) => break events,
+                        Err(_) => {
+                            return reject_uncommitted_responses_stream(&mut stream).await;
+                        }
+                    }
+                }
+                read = stream.read(&mut client_probe) => {
+                    match read {
+                        Ok(0) | Err(_) => return Ok(ResponsesStreamRelay::Relayed(0)),
+                        Ok(_) => return Ok(ResponsesStreamRelay::Relayed(0)),
+                    }
+                }
+            }
+        };
+
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let (mut client_read, mut client_write) = tokio::io::split(stream);
+        let mut client_probe = [0u8; 512];
+        let mut relayed = 0u64;
+
+        for event in initial_events {
+            tokio::time::timeout(self.stream_idle_timeout, client_write.write_all(&event))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "client stream write timed out")
+                })??;
+            relayed = relayed.saturating_add(event.len() as u64);
+        }
+
+        loop {
+            tokio::select! {
+                next = provider.next_chunk() => {
+                    match next? {
+                        Some(chunk) => {
+                            token_capture.observe(&chunk);
+                            for event in adapter.push(&chunk).map_err(adapter_io_error)? {
+                                tokio::time::timeout(
+                                    self.stream_idle_timeout,
+                                    client_write.write_all(&event),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    io::Error::new(io::ErrorKind::TimedOut, "client stream write timed out")
+                                })??;
+                                relayed = relayed.saturating_add(event.len() as u64);
+                            }
+                        }
+                        None => {
+                            for event in adapter.finish().map_err(adapter_io_error)? {
+                                tokio::time::timeout(
+                                    self.stream_idle_timeout,
+                                    client_write.write_all(&event),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    io::Error::new(io::ErrorKind::TimedOut, "client stream write timed out")
+                                })??;
+                                relayed = relayed.saturating_add(event.len() as u64);
+                            }
+                            return Ok(ResponsesStreamRelay::Relayed(relayed));
+                        }
+                    }
+                }
+                read = client_read.read(&mut client_probe) => {
+                    match read {
+                        Ok(0) | Err(_) => return Ok(ResponsesStreamRelay::Relayed(relayed)),
+                        Ok(_) => return Ok(ResponsesStreamRelay::Relayed(relayed)),
+                    }
+                }
+            }
         }
     }
 
@@ -1002,6 +1513,18 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+fn adapter_io_error(error: responses_adapter::AdapterError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.message)
+}
+
+async fn reject_uncommitted_responses_stream(
+    stream: &mut Box<dyn IoStream>,
+) -> io::Result<ResponsesStreamRelay> {
+    const BODY: &[u8] = br#"{"status":"bad_gateway"}"#;
+    respond_json(stream, 502, "Bad Gateway", BODY).await?;
+    Ok(ResponsesStreamRelay::Rejected(BODY.len() as u64))
+}
+
 /// Extracts the numeric status from a provider response head; a head that
 /// does not parse reports as 502 (the relay itself already failed closed).
 fn parse_status_code(head: &str) -> u16 {
@@ -1090,6 +1613,7 @@ mod tests {
                 max_request_body_bytes: 4096,
                 response_head_timeout_ms: 2_000,
                 stream_idle_timeout_ms: 2_000,
+                responses_to_chat_completions: false,
             },
             routing_table(upstream),
         )
@@ -1154,6 +1678,7 @@ mod tests {
             route("POST", "/v1/chat/completions"),
             Route::ChatCompletions
         );
+        assert_eq!(route("POST", "/v1/responses"), Route::Responses);
         assert_eq!(route("POST", "/v1/messages"), Route::Messages);
         assert_eq!(route("GET", "/v1/models"), Route::Models);
         assert_eq!(route("GET", "/v1/messages"), Route::MethodNotAllowed);

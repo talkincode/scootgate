@@ -42,14 +42,15 @@ password = "REPLACE_WITH_DEDICATED_GATE_EGRESS_PASSWORD"
 # tls = false
 # connect_timeout_ms = 10000
 
-# Provider API ingress bounds. The ScootGate serves three surfaces:
+# Provider API ingress bounds. The ScootGate serves three always-on surfaces:
 # POST /v1/chat/completions (OpenAI-compatible), POST /v1/messages
-# (Anthropic Messages), and GET /v1/models (public model listing), both
-# non-streaming and SSE.
+# (Anthropic Messages), and GET /v1/models (public model listing). The
+# Responses-to-Chat adapter is explicit and disabled by default.
 [api]
 max_request_body_bytes = 1048576
 response_head_timeout_ms = 30000
 stream_idle_timeout_ms = 300000
+responses_to_chat_completions = false
 
 # Request routing bounds. max_pre_send_attempts = 2 allows exactly one safe
 # reselect onto a different backend, and only while the request provably

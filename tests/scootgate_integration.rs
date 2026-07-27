@@ -273,6 +273,605 @@ fn gate_relays_openai_chat_completions_through_the_egress_proxy() {
     );
 }
 
+#[test]
+fn gate_converts_responses_requests_to_chat_completions_and_back() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-adapter","object":"chat.completion","created":1784907000,"model":"upstream-chat","choices":[{"index":0,"message":{"role":"assistant","content":"PONG"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let broker = spawn_mqtt_broker();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        mqtt_broker: broker.addr.to_string(),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    // `reasoning` is sent by OpenAI JS / agent clients and is ignored
+    // (no Chat Completions equivalent) rather than fail-closed.
+    let request_body = r#"{"model":"gpt-4o-mini","instructions":"Be concise.","input":[{"role":"user","content":[{"type":"input_text","text":"ping"}]}],"max_output_tokens":32,"temperature":0.2,"top_p":0.9,"stream":false,"reasoning":{"effort":"medium"}}"#;
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        request_body,
+    )
+    .expect("Responses adapter response");
+    assert_eq!(status, 200, "converted response must succeed, got {body}");
+
+    let response: Value = serde_json::from_str(&body).expect("Responses response JSON");
+    assert_eq!(
+        response["object"], "response",
+        "response envelope: {response}"
+    );
+    assert_eq!(
+        response["status"], "completed",
+        "response status: {response}"
+    );
+    assert_eq!(
+        response["model"], "gpt-4o-mini",
+        "the public model name must be preserved: {response}"
+    );
+    assert!(
+        response["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("resp_")),
+        "Responses ID must use the resp_ namespace: {response}"
+    );
+    assert_eq!(
+        response["output"][0]["type"], "message",
+        "output: {response}"
+    );
+    assert_eq!(
+        response["output"][0]["role"], "assistant",
+        "output role: {response}"
+    );
+    assert_eq!(
+        response["output"][0]["content"][0],
+        serde_json::json!({
+            "type": "output_text",
+            "text": "PONG",
+            "annotations": [],
+            "logprobs": [],
+        }),
+        "output text: {response}"
+    );
+    assert_eq!(response["usage"]["input_tokens"], 3, "usage: {response}");
+    assert_eq!(response["usage"]["output_tokens"], 5, "usage: {response}");
+    assert_eq!(response["usage"]["total_tokens"], 8, "usage: {response}");
+
+    let seen = provider.requests.lock().expect("provider log");
+    assert_eq!(seen.len(), 1, "provider must receive exactly one request");
+    let (head, body) = seen[0]
+        .split_once("\r\n\r\n")
+        .expect("provider request framing");
+    assert!(
+        head.starts_with("POST /v1/chat/completions HTTP/1.1"),
+        "Responses must target the upstream Chat Completions route, got {head}"
+    );
+    let converted: Value = serde_json::from_str(body).expect("converted Chat request JSON");
+    assert_eq!(
+        converted,
+        serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": [{"type": "text", "text": "ping"}]},
+            ],
+            "max_tokens": 32,
+            "temperature": 0.2,
+            "top_p": 0.9,
+            "stream": false,
+        }),
+        "unexpected Responses-to-Chat conversion"
+    );
+    drop(seen);
+
+    let usage = poll_until("Responses usage reaches the broker", || {
+        broker
+            .published
+            .lock()
+            .expect("published")
+            .iter()
+            .find(|(topic, _)| topic == "scootgate/usage")
+            .map(|(_, payload)| payload.clone())
+    });
+    let usage: Value = serde_json::from_slice(&usage).expect("Responses usage JSON");
+    assert_eq!(usage["path"], "/v1/responses", "client path: {usage}");
+    assert_eq!(usage["prompt_tokens"], 3, "provider usage: {usage}");
+    assert_eq!(usage["completion_tokens"], 5, "provider usage: {usage}");
+    assert_eq!(
+        usage["charge_state"], "provider_reported",
+        "charge state: {usage}"
+    );
+}
+
+#[test]
+fn gate_preserves_non_streaming_chat_refusals() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-refusal","object":"chat.completion","created":1784907007,"model":"upstream-chat","choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"I cannot help with that."},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":6,"total_tokens":9}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("x-api-key", PRIMARY_KEY),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"unsafe request"}"#,
+    )
+    .expect("Responses refusal response");
+    assert_eq!(status, 200, "valid refusal must not become a 502: {body}");
+
+    let response: Value = serde_json::from_str(&body).expect("Responses refusal JSON");
+    assert_eq!(response["output"][0]["content"][0]["type"], "refusal");
+    assert_eq!(
+        response["output"][0]["content"][0]["refusal"],
+        "I cannot help with that."
+    );
+    assert!(
+        response.pointer("/output/0/content/0/text").is_none(),
+        "refusal must not be represented as output_text: {response}"
+    );
+}
+
+#[test]
+fn gate_converts_responses_function_tools_and_chat_tool_calls() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-tools","object":"chat.completion","created":1784907002,"model":"upstream-chat","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_weather","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":8,"completion_tokens":6,"total_tokens":14}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let request_body = r#"{"model":"gpt-4o-mini","input":"What is the weather?","tools":[{"type":"function","name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false},"strict":true}],"tool_choice":{"type":"function","name":"get_weather"},"parallel_tool_calls":false}"#;
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        request_body,
+    )
+    .expect("Responses function-call response");
+    assert_eq!(status, 200, "function-call conversion failed: {body}");
+
+    let response: Value = serde_json::from_str(&body).expect("Responses function-call JSON");
+    assert_eq!(
+        response["output"],
+        serde_json::json!([{
+            "id": "fc_weather",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "call_weather",
+            "name": "get_weather",
+            "arguments": "{\"city\":\"Paris\"}",
+        }]),
+        "Chat tool calls must become Responses function_call items: {response}"
+    );
+    assert_eq!(
+        response["parallel_tool_calls"], false,
+        "request option must survive in the Responses envelope"
+    );
+
+    let seen = provider.requests.lock().expect("provider log");
+    assert_eq!(seen.len(), 1, "provider request count");
+    let (_, body) = seen[0]
+        .split_once("\r\n\r\n")
+        .expect("provider request framing");
+    let converted: Value = serde_json::from_str(body).expect("converted tool request JSON");
+    assert_eq!(
+        converted["tools"],
+        serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false,
+                },
+                "strict": true,
+            },
+        }]),
+        "Responses function definitions must use the Chat tools envelope"
+    );
+    assert_eq!(
+        converted["tool_choice"],
+        serde_json::json!({
+            "type": "function",
+            "function": {"name": "get_weather"},
+        }),
+        "specific function choice must use the Chat shape"
+    );
+    assert_eq!(converted["parallel_tool_calls"], false);
+}
+
+#[test]
+fn gate_converts_responses_function_call_history_into_chat_messages() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-followup","object":"chat.completion","created":1784907003,"model":"upstream-chat","choices":[{"index":0,"message":{"role":"assistant","content":"It is 18 C."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let request_body = r#"{"model":"gpt-4o-mini","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Weather in Paris?"}]},{"type":"function_call","id":"fc_previous","call_id":"call_previous","name":"get_weather","arguments":"{\"city\":\"Paris\"}"},{"type":"function_call_output","call_id":"call_previous","output":"{\"temperature_c\":18}"}]}"#;
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        request_body,
+    )
+    .expect("Responses function history response");
+    assert_eq!(status, 200, "function history conversion failed: {body}");
+
+    let seen = provider.requests.lock().expect("provider log");
+    assert_eq!(seen.len(), 1, "provider request count");
+    let (_, body) = seen[0]
+        .split_once("\r\n\r\n")
+        .expect("provider request framing");
+    let converted: Value = serde_json::from_str(body).expect("converted history request JSON");
+    assert_eq!(
+        converted["messages"],
+        serde_json::json!([
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Weather in Paris?"}],
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_previous",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": "{\"city\":\"Paris\"}",
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_previous",
+                "content": "{\"temperature_c\":18}",
+            },
+        ]),
+        "Responses function history must become ordered Chat messages"
+    );
+}
+
+#[test]
+fn gate_rejects_unconvertible_responses_fields_before_egress() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-must-not-run"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"continue","previous_response_id":"resp_previous"}"#,
+    )
+    .expect("unsupported Responses request");
+    assert_eq!(status, 400, "unsupported field must be rejected: {body}");
+    let error: Value = serde_json::from_str(&body).expect("OpenAI error JSON");
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["param"], "previous_response_id");
+    assert_eq!(error["error"]["code"], "unsupported_parameter");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot be converted")),
+        "error must explain the adapter boundary: {error}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        provider.requests.lock().expect("provider log").is_empty(),
+        "rejected fields must never reach a provider"
+    );
+    assert!(
+        proxy.connects.lock().expect("proxy log").is_empty(),
+        "rejected fields must never open an egress tunnel"
+    );
+}
+
+#[test]
+fn gate_rejects_invalid_responses_state_fields_before_egress() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-must-not-run"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    for (param, request_body) in [
+        (
+            "store",
+            r#"{"model":"gpt-4o-mini","input":"continue","store":1}"#,
+        ),
+        (
+            "truncation",
+            r#"{"model":"gpt-4o-mini","input":"continue","truncation":1}"#,
+        ),
+    ] {
+        let (status, body) = post_json(
+            gate.api_addr,
+            "/v1/responses",
+            &[
+                ("x-api-key", PRIMARY_KEY),
+                ("content-type", "application/json"),
+            ],
+            request_body,
+        )
+        .expect("invalid Responses state field");
+        assert_eq!(
+            status, 400,
+            "{param} must be rejected before egress: {body}"
+        );
+        let error: Value = serde_json::from_str(&body).expect("OpenAI error JSON");
+        assert_eq!(error["error"]["param"], param);
+        assert_eq!(error["error"]["code"], "unsupported_parameter");
+    }
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        provider.requests.lock().expect("provider log").is_empty(),
+        "invalid state fields must never reach a provider"
+    );
+    assert!(
+        proxy.connects.lock().expect("proxy log").is_empty(),
+        "invalid state fields must never open an egress tunnel"
+    );
+}
+
+#[test]
+fn gate_rejects_invalid_responses_option_types_before_egress() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-must-not-run"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    for (param, request_body) in [
+        (
+            "stream",
+            r#"{"model":"gpt-4o-mini","input":"continue","stream":"yes"}"#,
+        ),
+        (
+            "parallel_tool_calls",
+            r#"{"model":"gpt-4o-mini","input":"continue","parallel_tool_calls":1}"#,
+        ),
+        (
+            "metadata",
+            r#"{"model":"gpt-4o-mini","input":"continue","metadata":[]}"#,
+        ),
+        (
+            "max_output_tokens",
+            r#"{"model":"gpt-4o-mini","input":"continue","max_output_tokens":"32"}"#,
+        ),
+        (
+            "temperature",
+            r#"{"model":"gpt-4o-mini","input":"continue","temperature":"cold"}"#,
+        ),
+        (
+            "top_p",
+            r#"{"model":"gpt-4o-mini","input":"continue","top_p":false}"#,
+        ),
+        (
+            "stream_options",
+            r#"{"model":"gpt-4o-mini","input":"continue","stream_options":[]}"#,
+        ),
+    ] {
+        let (status, body) = post_json(
+            gate.api_addr,
+            "/v1/responses",
+            &[
+                ("x-api-key", PRIMARY_KEY),
+                ("content-type", "application/json"),
+            ],
+            request_body,
+        )
+        .expect("invalid Responses option type");
+        assert_eq!(
+            status, 400,
+            "{param} must be rejected before egress: {body}"
+        );
+        let error: Value = serde_json::from_str(&body).expect("OpenAI error JSON");
+        assert_eq!(error["error"]["param"], param);
+        assert_eq!(error["error"]["code"], "unsupported_parameter");
+    }
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        provider.requests.lock().expect("provider log").is_empty(),
+        "invalid option types must never reach a provider"
+    );
+    assert!(
+        proxy.connects.lock().expect("proxy log").is_empty(),
+        "invalid option types must never open an egress tunnel"
+    );
+}
+
+#[test]
+fn gate_authorizes_responses_requests_before_running_the_adapter() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-must-not-run"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+    let request_body = r#"{"model":"gpt-4o-mini","input":"hi"}"#;
+
+    let (missing_status, _) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[("content-type", "application/json")],
+        request_body,
+    )
+    .expect("missing-key Responses response");
+    assert_eq!(missing_status, 401);
+    let (revoked_status, _) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {REVOKED_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        request_body,
+    )
+    .expect("revoked-key Responses response");
+    assert_eq!(revoked_status, 401);
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        provider.requests.lock().expect("provider log").is_empty()
+            && proxy.connects.lock().expect("proxy log").is_empty(),
+        "unauthorized Responses requests must be rejected before conversion and egress"
+    );
+}
+
+#[test]
+fn gate_keeps_the_responses_adapter_disabled_by_default() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-must-not-run"}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"hi"}"#,
+    )
+    .expect("disabled Responses route");
+    assert_eq!(status, 404, "adapter must require explicit opt-in: {body}");
+    assert!(
+        provider.requests.lock().expect("provider log").is_empty()
+            && proxy.connects.lock().expect("proxy log").is_empty(),
+        "the disabled adapter must not open egress"
+    );
+}
+
+#[test]
+fn gate_fails_closed_and_recovers_responses_requests_with_the_egress_proxy() {
+    let provider = spawn_provider(ProviderScript::Json {
+        body: r#"{"id":"chatcmpl-recovered","object":"chat.completion","created":1784907005,"model":"upstream-chat","choices":[{"index":0,"message":{"role":"assistant","content":"PONG"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+    });
+    let proxy = spawn_connect_proxy();
+    proxy.failing.store(true, Ordering::SeqCst);
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+    let request_body = r#"{"model":"gpt-4o-mini","input":"ping"}"#;
+    let headers = [
+        ("authorization", format!("Bearer {PRIMARY_KEY}")),
+        ("content-type", "application/json".to_string()),
+    ];
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+
+    let (failed_status, failed_body) =
+        post_json(gate.api_addr, "/v1/responses", &header_refs, request_body)
+            .expect("Responses proxy failure");
+    assert_eq!(
+        failed_status, 502,
+        "the adapter must never bypass a failed proxy: {failed_body}"
+    );
+    assert!(
+        provider.requests.lock().expect("provider log").is_empty(),
+        "a failed CONNECT must not reach the provider"
+    );
+
+    proxy.failing.store(false, Ordering::SeqCst);
+    let (recovered_status, recovered_body) =
+        post_json(gate.api_addr, "/v1/responses", &header_refs, request_body)
+            .expect("Responses proxy recovery");
+    assert_eq!(
+        recovered_status, 200,
+        "adapter must recover after the mandatory proxy returns: {recovered_body}"
+    );
+    let recovered: Value = serde_json::from_str(&recovered_body).expect("recovered Responses JSON");
+    assert_eq!(recovered["output"][0]["content"][0]["text"], "PONG");
+    assert_eq!(
+        provider.requests.lock().expect("provider log").len(),
+        1,
+        "only the post-recovery request may reach the provider"
+    );
+}
+
 /// Ollama ships an OpenAI-compatible `POST /v1/chat/completions` surface
 /// (see the upstream `docs/openai.md`), so a self-hosted Ollama daemon is
 /// just another `openai_compatible` backend in `[backends]` -- no ScootGate
@@ -431,6 +1030,294 @@ fn gate_streams_ollama_openai_compatible_sse_to_completion() {
         seen.contains(r#""stream":true"#),
         "provider must see the client's stream:true request, got {seen}"
     );
+}
+
+#[test]
+fn gate_converts_chunked_chat_sse_into_responses_events_incrementally() {
+    let provider = spawn_provider(ProviderScript::ChunkedSseSequence {
+        events: &[
+            r#"{"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1784907001,"model":"upstream-chat","choices":[{"index":0,"delta":{"role":"assistant","content":"Sure"},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1784907001,"model":"upstream-chat","choices":[{"index":0,"delta":{"content":"!"},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl-stream","object":"chat.completion.chunk","created":1784907001,"model":"upstream-chat","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2,"total_tokens":4}}"#,
+        ],
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let request_body = r#"{"model":"gpt-4o-mini","input":"hi","stream":true}"#;
+    let mut stream = open_post(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        request_body,
+    );
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set stream read timeout");
+
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let first_delta_deadline = Instant::now() + Duration::from_millis(300);
+    while !String::from_utf8_lossy(&received).contains(r#""delta":"Sure""#) {
+        assert!(
+            Instant::now() < first_delta_deadline,
+            "first converted delta was not streamed incrementally: {}",
+            String::from_utf8_lossy(&received)
+        );
+        let n = stream.read(&mut chunk).expect("read converted SSE");
+        assert!(n > 0, "converted stream closed before the first delta");
+        received.extend_from_slice(&chunk[..n]);
+    }
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&chunk[..n]),
+            Err(error) => panic!("read remaining converted SSE: {error}"),
+        }
+    }
+
+    let text = String::from_utf8(received).expect("converted SSE is UTF-8");
+    assert!(
+        text.starts_with("HTTP/1.1 200")
+            && text
+                .to_ascii_lowercase()
+                .contains("content-type: text/event-stream"),
+        "Responses SSE headers: {text}"
+    );
+    let expected_events = [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed",
+    ];
+    let mut cursor = 0;
+    for event in expected_events {
+        let offset = text[cursor..]
+            .find(&format!("event: {event}\n"))
+            .unwrap_or_else(|| panic!("missing or out-of-order {event} event: {text}"));
+        cursor += offset;
+    }
+    assert!(
+        text.contains(r#""delta":"Sure""#)
+            && text.contains(r#""delta":"!""#)
+            && text.contains(r#""text":"Sure!""#),
+        "converted text deltas and terminal value: {text}"
+    );
+    assert!(
+        text.contains(r#""input_tokens":2"#)
+            && text.contains(r#""output_tokens":2"#)
+            && text.contains(r#""total_tokens":4"#),
+        "completed event must carry mapped provider usage: {text}"
+    );
+    assert!(
+        !text.contains("chat.completion.chunk") && !text.contains("data: [DONE]"),
+        "Chat wire details must not leak through the Responses stream: {text}"
+    );
+
+    let seen = provider.requests.lock().expect("provider log").join("\n");
+    assert!(
+        seen.starts_with("POST /v1/chat/completions HTTP/1.1") && seen.contains(r#""stream":true"#),
+        "the adapter must request an upstream Chat Completions stream: {seen}"
+    );
+}
+
+#[test]
+fn gate_returns_bad_gateway_before_committing_an_invalid_responses_stream() {
+    let provider = spawn_provider(ProviderScript::ChatSseRaw {
+        body: "data: not-json\n\n",
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("x-api-key", PRIMARY_KEY),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"hi","stream":true}"#,
+    )
+    .expect("invalid upstream Responses stream");
+
+    assert_eq!(
+        status, 502,
+        "invalid first SSE event must fail before 200: {body}"
+    );
+    assert_eq!(body, r#"{"status":"bad_gateway"}"#);
+}
+
+#[test]
+fn gate_never_completes_a_truncated_responses_stream() {
+    let provider = spawn_provider(ProviderScript::ChatSseRaw {
+        body: concat!(
+            "data: {\"id\":\"chatcmpl-truncated\",\"object\":\"chat.completion.chunk\",\"created\":1784907008,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-truncated\""
+        ),
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let (status, body) = post_json(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("x-api-key", PRIMARY_KEY),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"hi","stream":true}"#,
+    )
+    .expect("truncated upstream Responses stream");
+
+    assert_eq!(
+        status, 200,
+        "the first valid event commits the SSE response"
+    );
+    assert!(
+        body.contains(r#""delta":"partial""#),
+        "the valid prefix must remain incremental: {body}"
+    );
+    assert!(
+        !body.contains("event: response.completed\n"),
+        "truncated upstream data must never produce response.completed: {body}"
+    );
+}
+
+#[test]
+fn gate_converts_streaming_chat_tool_calls_into_responses_function_events() {
+    let provider = spawn_provider(ProviderScript::ChunkedSseSequence {
+        events: &[
+            r#"{"id":"chatcmpl-stream-tools","object":"chat.completion.chunk","created":1784907004,"model":"upstream-chat","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_weather","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl-stream-tools","object":"chat.completion.chunk","created":1784907004,"model":"upstream-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl-stream-tools","object":"chat.completion.chunk","created":1784907004,"model":"upstream-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl-stream-tools","object":"chat.completion.chunk","created":1784907004,"model":"upstream-chat","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":8,"completion_tokens":6,"total_tokens":14}}"#,
+        ],
+    });
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let mut stream = open_post(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"Weather?","tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"},"strict":false}],"stream":true}"#,
+    );
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set stream read timeout");
+    let mut received = Vec::new();
+    stream
+        .read_to_end(&mut received)
+        .expect("read function-call SSE");
+    let text = String::from_utf8(received).expect("function-call SSE is UTF-8");
+
+    let expected_events = [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+        "response.completed",
+    ];
+    let mut cursor = 0;
+    for event in expected_events {
+        let offset = text[cursor..]
+            .find(&format!("event: {event}\n"))
+            .unwrap_or_else(|| panic!("missing or out-of-order {event} event: {text}"));
+        cursor += offset;
+    }
+    assert!(
+        text.contains(r#""delta":"{\"city\":"#)
+            && text.contains(r#""delta":"\"Paris\"}"#)
+            && text.contains(r#""arguments":"{\"city\":\"Paris\"}"#),
+        "function argument deltas must be accumulated into the terminal item: {text}"
+    );
+    assert!(
+        text.contains(r#""call_id":"call_weather""#)
+            && text.contains(r#""name":"get_weather""#)
+            && text.contains(r#""id":"fc_weather""#),
+        "function call identity must be stable across stream events: {text}"
+    );
+    assert!(
+        !text.contains("response.content_part")
+            && !text.contains("response.output_text")
+            && !text.contains("chat.completion.chunk"),
+        "a pure function call must not emit text-content events or Chat wire objects: {text}"
+    );
+}
+
+#[test]
+fn gate_propagates_responses_stream_cancellation_to_the_chat_provider() {
+    let provider = spawn_provider(ProviderScript::ChatSseThenHold);
+    let proxy = spawn_connect_proxy();
+    let gate = spawn_gate_with(GateOptions {
+        responses_to_chat_completions: true,
+        egress_addr: proxy.addr.to_string(),
+        openai_upstream: format!("http://{}", provider.addr),
+        ..GateOptions::default()
+    });
+    wait_for_response(gate.health_addr, "/readyz");
+
+    let mut stream = open_post(
+        gate.api_addr,
+        "/v1/responses",
+        &[
+            ("authorization", &format!("Bearer {PRIMARY_KEY}")),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-4o-mini","input":"write forever","stream":true}"#,
+    );
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set stream read timeout");
+    let mut received = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&received).contains(r#""delta":"partial""#) {
+        let read = stream.read(&mut chunk).expect("read converted stream");
+        assert!(read > 0, "stream ended before the converted delta");
+        received.extend_from_slice(&chunk[..read]);
+    }
+    drop(stream);
+
+    poll_until("Responses cancellation reaches Chat provider", || {
+        provider.cancelled.load(Ordering::SeqCst).then_some(())
+    });
 }
 
 #[test]
@@ -693,6 +1580,8 @@ struct GateOptions {
     openai_upstream: String,
     anthropic_upstream: String,
     mqtt_broker: String,
+    /// Explicit opt-in for the Responses API to Chat Completions adapter.
+    responses_to_chat_completions: bool,
     /// When set, replaces the default `[routing]`/`[credentials]`/
     /// `[backends]`/`[models]` block verbatim so tests can shape their own
     /// backend topology. Credentials may reference `OPENAI_KEY_ENV`.
@@ -719,6 +1608,7 @@ impl Default for GateOptions {
             openai_upstream: "http://127.0.0.1:1".to_string(),
             anthropic_upstream: "http://127.0.0.1:1".to_string(),
             mqtt_broker: "127.0.0.1:1".to_string(),
+            responses_to_chat_completions: false,
             routing_toml: None,
             usage_toml: None,
             tls: false,
@@ -904,6 +1794,11 @@ targets = [{{ backend = "anthropic-primary", model = "claude-3-5-haiku-latest" }
             workdir.join("usage-outbox").display()
         )
     });
+    let responses_adapter_section = if options.responses_to_chat_completions {
+        "[api]\nresponses_to_chat_completions = true\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &config_path,
         format!(
@@ -936,6 +1831,7 @@ password = "{EGRESS_PASSWORD}"
 
 {routing_toml}
 {usage_toml}
+{responses_adapter_section}
 [mqtt]
 broker = "mqtt://{mqtt_broker}"
 
@@ -1299,6 +2195,11 @@ enum ProviderScript {
     /// Send one SSE event, then hold the stream open; set `cancelled` once
     /// the peer goes away.
     SseThenHold,
+    /// Send one Chat Completions text delta and hold until the gateway
+    /// propagates a Responses client cancellation.
+    ChatSseThenHold,
+    /// Send the provided Chat SSE bytes verbatim and close.
+    ChatSseRaw { body: &'static str },
     /// Send a short sequence of SSE events with a small pacing gap between
     /// each, then close normally. Models a provider finishing its own
     /// stream (e.g. Ollama's OpenAI-compatible `stream: true` mode ending
@@ -1306,6 +2207,9 @@ enum ProviderScript {
     /// which models a client-driven cancel of a stream the provider never
     /// finishes on its own.
     SseSequence { events: &'static [&'static str] },
+    /// Send an OpenAI-compatible SSE sequence using HTTP/1.1 chunked transfer
+    /// framing, as real provider servers commonly do.
+    ChunkedSseSequence { events: &'static [&'static str] },
 }
 
 /// Records what the fake provider observed: request heads + bodies, and
@@ -1389,6 +2293,28 @@ fn spawn_provider(script: ProviderScript) -> FakeProvider {
                 }
                 cancel_flag.store(true, Ordering::SeqCst);
             }
+            ProviderScript::ChatSseThenHold => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"id\":\"chatcmpl-cancel\",\"object\":\"chat.completion.chunk\",\"created\":1784907006,\"model\":\"upstream-chat\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                );
+                let mut byte = [0u8; 1];
+                loop {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    }
+                }
+                cancel_flag.store(true, Ordering::SeqCst);
+            }
+            ProviderScript::ChatSseRaw { body } => {
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
             ProviderScript::SseSequence { events } => {
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
@@ -1401,6 +2327,22 @@ fn spawn_provider(script: ProviderScript) -> FakeProvider {
                     std::thread::sleep(Duration::from_millis(120));
                 }
                 let _ = stream.write_all(b"data: [DONE]\n\n");
+            }
+            ProviderScript::ChunkedSseSequence { events } => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                for event in events {
+                    let payload = format!("data: {event}\n\n");
+                    let _ = stream.write_all(format!("{:X}\r\n", payload.len()).as_bytes());
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.write_all(b"\r\n");
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                let done = b"data: [DONE]\n\n";
+                let _ = stream.write_all(format!("{:X}\r\n", done.len()).as_bytes());
+                let _ = stream.write_all(done);
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
             }
         }
     });

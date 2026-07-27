@@ -40,6 +40,7 @@ Content-Type: application/json
 | 方法 | 路径 | 协议 |
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible |
+| `POST` | `/v1/responses` | 可选 Responses-to-Chat 显式适配器 |
 | `POST` | `/v1/messages` | Anthropic Messages |
 | `GET` | `/v1/models` | OpenAI-compatible 模型目录 |
 
@@ -88,6 +89,100 @@ ScootGate 选择 `openai_compatible` target，把公共 `model` 改写为真实�
 保留其他 JSON 字段，然后注入 backend credential。
 
 当 `stream: true` 时要求 target 支持 stream，并透明转发 Provider SSE。
+
+## `POST /v1/responses`
+
+该端点默认关闭。只有配置以下开关后才存在：
+
+```toml
+[api]
+responses_to_chat_completions = true
+```
+
+关闭时返回 404。开启后，ScootGate 选择 `openai_compatible` target，把请求显式
+转换后发送至上游 `POST /v1/chat/completions`；它不是任意协议转换器。
+
+### 支持的请求子集
+
+| Responses 字段／item | Chat Completions 映射 |
+| --- | --- |
+| `model` | 路由公共模型名，再改写为 target 真实模型名 |
+| 字符串 `input` | 单条 `user` message |
+| `input` message + `input_text`／`output_text` | 对应 Chat message + `text` content |
+| `instructions` | 前置 `system` message |
+| `max_output_tokens` | `max_tokens` |
+| `temperature`、`top_p` | 同名字段 |
+| `stream` | 同名字段；流式时强制请求 Provider 返回 usage |
+| function `tools` | Chat `tools[].function` |
+| `tool_choice` | `auto`／`none`／`required` 或指定 function |
+| `parallel_tool_calls` | 同名字段 |
+| `function_call`／`function_call_output` input item | assistant tool call／tool result message |
+| `store: false`、`truncation: "disabled"` | 无状态适配器的固定语义 |
+| `metadata` | 保留在 Responses 响应 envelope，不发送给 Provider |
+| 默认 `text.format.type = "text"` | 文本输出 |
+| `stream_options.include_obfuscation = false` | 接受；适配器不生成 obfuscation |
+
+所有映射或保留字段都在连接 egress 前校验类型：`stream` 和
+`parallel_tool_calls` 必须是布尔值，`metadata` 必须是 object，
+`max_output_tokens` 必须是正整数，`temperature`／`top_p` 必须是数字，
+`stream_options` 必须是只包含受支持字段的 object。
+
+以下客户端常发字段**静默忽略**（无 Chat 等价物，不改变路由语义，避免
+OpenAI JS／agent 运行时无谓 400）：
+
+- `reasoning`（含 `effort` 等子字段）
+- `include`、`service_tier`、`user`、`prompt_cache_key`、`safety_identifier`
+- `max_tool_calls`、`top_logprobs`
+
+非流式 Chat text、`refusal` 和 `tool_calls` 分别转换为 Responses message
+中的 `output_text`、`refusal` content part 和 `function_call` output item；
+Provider 原生 `prompt_tokens`／`completion_tokens` 映射为 Responses usage，
+公共模型名不会被上游真实名替换。
+
+### 明确拒绝的输入
+
+以下内容无法在无状态 Chat Completions 请求中保持语义，因此返回 400，且不会
+连接 egress 或 Provider：
+
+- `previous_response_id`、`conversation`、`background`、prompt template；
+- hosted／MCP／computer／file search 等非 function tool；
+- image、file、refusal 等未列出的 input content；
+- `store: true`、自动 truncation、structured text format、stream obfuscation；
+- 已支持字段的错误类型或取值；
+- context management、moderation 等未列入「支持」或「忽略」的非空字段；
+- 任意未知非空字段。
+
+错误采用 OpenAI shape，`error.code` 为 `unsupported_parameter`，
+`error.param` 指向拒绝字段或 item。
+
+### SSE 转换
+
+上游 Chat SSE（包括 HTTP chunked transfer）会增量转换为 Responses 事件。
+文本流包含：
+
+```text
+response.created
+response.in_progress
+response.output_item.added
+response.content_part.added
+response.output_text.delta
+response.output_text.done
+response.content_part.done
+response.output_item.done
+response.completed
+```
+
+refusal 流使用 `response.refusal.delta`／`done`；函数调用流使用
+`response.function_call_arguments.delta`／`done`，两者都不伪造文本 content
+事件。
+
+SSE decoder 接受 CR、LF、CRLF 行结束及任意网络 chunk 切分，单条上游 SSE
+record 上限为 256 KiB。首个事件必须是合法 Chat SSE，否则在提交流式 200 前
+返回 502；之后的 response ID，以及每个 tool index 对应的 call ID／函数名，
+必须保持一致。只有 `[DONE]`，或无残留 record 且已出现 `finish_reason` 的 clean
+EOF，才能生成 `response.completed`；截断、超限、身份变化或 `[DONE]` 后数据会
+终止流且不生成完成事件。客户端断开会关闭 Provider tunnel；ScootGate 不等待
+上游生成完毕。
 
 ## `POST /v1/messages`
 

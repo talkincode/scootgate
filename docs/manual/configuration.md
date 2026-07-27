@@ -79,6 +79,11 @@ ScootGate 使用 TOML 配置，并对所有结构启用未知字段拒绝。拼�
 | `max_request_body_bytes` | `1048576` | `1..=67108864` |
 | `response_head_timeout_ms` | `30000` | `1..=300000`；选择、连接、TLS、写入和响应头共享 |
 | `stream_idle_timeout_ms` | `300000` | `1..=3600000` |
+| `responses_to_chat_completions` | `false` | 显式开启 `/v1/responses` → 上游 `/v1/chat/completions` 适配器 |
+
+适配器关闭时 `/v1/responses` 返回 404；开启后仍使用 `openai_compatible`
+模型池、强制 egress、熔断和禁止 PossiblySent 重试的现有边界。支持字段与拒绝
+字段见[客户端 HTTP API](../protocols/client-api.md)。
 
 ## `[routing]`
 

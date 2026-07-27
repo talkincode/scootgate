@@ -4,11 +4,12 @@
 
 ## 客户端入口
 
-ScootGate 提供三个需要 API key 的 HTTP 入口：
+ScootGate 提供三个始终存在、一个显式启用的 API-key 鉴权 HTTP 入口：
 
 | 方法 | 路径 | 功能 |
 | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible 聊天与 SSE |
+| `POST` | `/v1/responses` | 可选的 Responses-to-Chat 显式适配器 |
 | `POST` | `/v1/messages` | Anthropic Messages 与 SSE |
 | `GET` | `/v1/models` | 列出公共 OpenAI-compatible 模型 |
 
@@ -50,6 +51,9 @@ ScootGate 不创建用户、租户、套餐或 API key；这些属于外部控�
 
 能力由请求体推导。需要某项能力的请求只在声明支持该能力的 target 中选择。
 OpenAI-compatible 和 Anthropic Messages 使用独立协议池，不做隐式转换。
+唯一的跨协议例外是默认关闭的 `/v1/responses` 显式适配器：开启
+`api.responses_to_chat_completions` 后，它只把文档列出的 Responses 子集转换为
+上游 Chat Completions；不可无损转换的字段在出网前返回 400。
 
 ## 负载均衡
 
@@ -123,6 +127,6 @@ outbox 满或不可写时按 `drop_newest` 丢弃新事件并计数，API 数据
 - 用户、租户、套餐或 API key 管理控制面；
 - Provider 直连回落；
 - 可能已发送请求的自动重试、对冲或多 backend 竞速；
-- 任意规则 DSL、脚本路由或跨协议转换；
+- 任意规则 DSL、脚本路由，以及未明确列出或隐式发生的跨协议转换；
 - 权威计费账本；
 - 公共 API 上的管理端点。

@@ -3,8 +3,9 @@
 ScootGate 是一个独立部署、默认拒绝的 AI Provider API 网关，由本仓库独立开发、
 测试和发布。
 
-它提供 OpenAI `POST /v1/chat/completions`、`GET /v1/models` 与 Anthropic
-`POST /v1/messages` 兼容入口，使用控制面下发的 SHA-256 API-key
+它提供 OpenAI `POST /v1/chat/completions`、`GET /v1/models`、Anthropic
+`POST /v1/messages` 兼容入口，以及默认关闭的
+Responses-to-Chat `POST /v1/responses` 显式适配器，使用控制面下发的 SHA-256 API-key
 授权快照鉴权，按公共模型目录把请求路由到多个加权后端（改写为后端真实
 模型名并注入上游凭据），并强制所有 Provider 流量经配置的 HTTP CONNECT
 或 SOCKS5 代理出站。代理不可用时请求失败，不会回落直连。
@@ -18,6 +19,8 @@ ScootGate 是一个独立部署、默认拒绝的 AI Provider API 网关，由�
   未配置时为开发用明文模式，生产环境必须二选一提供 TLS 终止。
 - 请求"可能已到达 Provider"后绝不自动重试，避免重复计费副作用；
   仅当确定字节未发出时才在后端间至多改选一次。
+- 不做任意或隐式协议转换；`/v1/responses` 仅在
+  `api.responses_to_chat_completions = true` 时按文档列出的有损边界显式转换。
 
 ## 本地运行
 
@@ -60,7 +63,8 @@ cargo run --release -- --config scootgate.toml
   MQTT QoS 1 投递，PUBACK 后删除，重启按稳定 `event_id` 重放；磁盘达到
   `max_outbox_bytes` 时按 `drop_newest` 丢新并计数，数据面继续服务。
   token 字段只取 Provider 原生 usage，缺失时为 `null`，不按字节估算；
-- `[api]`（可选）：请求体上限与响应超时；
+- `[api]`（可选）：请求体上限、响应超时，以及默认关闭的
+  `responses_to_chat_completions` 显式适配器；
 - `[mqtt]`：用量上报（schema 2）、授权通知与路由快照通知通道。
 
 额外私有 CA 可通过 `SCOOTGATE_EXTRA_CA_CERTS` 指定；其值是平台路径分隔符
@@ -112,8 +116,9 @@ cargo build --release --locked
 ```
 
 进程级测试覆盖独立监听、授权快照、强制上游代理出站、OpenAI/Anthropic/Ollama
-兼容转发、SSE、公共模型目录、多后端加权负载、熔断与安全改选、上游凭据
-停用与限流冷却、原生入口 TLS、用量事件、MQTT 通知和有界停机。
+兼容转发、Responses-to-Chat 非流式／SSE／函数工具／refusal 转换及畸形流
+fail-closed、公共模型目录、多后端加权负载、熔断与安全改选、上游凭据停用与
+限流冷却、原生入口 TLS、用量事件、MQTT 通知和有界停机。
 
 ## 来源与许可
 

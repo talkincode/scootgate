@@ -1,7 +1,7 @@
 # ScootGate 项目画像与方向
 
 - 状态：Living Document
-- 更新：2026-07-21
+- 更新：2026-07-23
 - 定位：北极星与护栏。本文回答"做成什么样、绝不做什么、验证到什么程度"，
   不规定实现顺序与施工步骤。分布式路由能力的设计基线见
   [模型路由与负载均衡开发草案](./model-routing-load-balancing-draft.md)。
@@ -62,6 +62,13 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
   请求体原样透传、上游凭据注入、客户端 key 不出网；证据：
   `gate_relays_openai_chat_completions_through_the_egress_proxy`、
   `gate_relays_ollama_openai_compatible_chat_completion_verbatim`。
+- **Responses-to-Chat 显式适配器**（默认关闭）：把受支持的
+  `POST /v1/responses` 文本、函数工具、函数调用历史和 chunked SSE 转换到
+  上游 Chat Completions；不可转换字段在出网前拒绝，客户端取消传播，仍遵守
+  强制代理与 PossiblySent 禁止重试；证据：
+  `gate_converts_responses_requests_to_chat_completions_and_back`、
+  `gate_converts_chunked_chat_sse_into_responses_events_incrementally`、
+  `gate_converts_streaming_chat_tool_calls_into_responses_function_events`。
 - **Anthropic 转发与 SSE**（`POST /v1/messages`）：增量流式转发、
   客户端取消传播；证据：
   `gate_streams_anthropic_sse_incrementally_and_propagates_client_cancel`、
@@ -124,7 +131,8 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 - 不自动重试可能已到达 Provider 的请求；不做对冲请求与多后端竞速。
 - 不把客户端原始 API key 或 Provider 凭据写入缓存、日志、错误响应或事件。
 - 不把用量事件当作权威计费账本（权威计费需另立设计）。
-- 不做任意规则 DSL、正则或脚本化路由；不做跨协议隐式转换。
+- 不做任意规则 DSL、正则或脚本化路由；不做任意或隐式跨协议转换。
+  仅允许配置显式开启、公开契约列出且不可转换字段 fail-closed 的适配器。
 - 不在请求热路径引入中心数据库、分布式锁或节点共识。
 - 不自动发现互联网上的后端。
 
@@ -150,6 +158,8 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 - **待定**：`/metrics` 端点（草案 §18.3）。
 - **已决**：Anthropic Messages 前端入口保留为独立协议面
   `anthropic_messages`（草案 §23 冻结项已落地）。
+- **已决**：Responses-to-Chat 作为默认关闭的显式适配器，不新增 backend
+  protocol，也不把它扩展为通用转换 DSL。
 
 ## 完成的样子
 
@@ -181,6 +191,7 @@ ScootGate 是独立部署、默认拒绝（fail-closed）的 AI Provider API 网
 | --- | --- | --- | --- | --- | --- | --- |
 | 授权快照鉴权 | 高（权限） | ✅ | ✅ 无快照拒绝 | ✅ 有效 key／未授权 key／吊销 key | ✅ 新快照原子替换旧快照 | `gate_authorizes_keys_from_control_plane_snapshot_and_caches_digests_only`、`gate_rejects_api_keys_and_stays_unready_until_a_snapshot_loads`、`gate_revokes_keys_when_the_control_plane_publishes_a_newer_snapshot` |
 | OpenAI 兼容转发 | 高（计费副作用） | ✅ | ✅ 出口不可达→502 | ✅ 同鉴权行 | 不适用（无状态变更；禁止重试是铁律） | `gate_relays_openai_chat_completions_through_the_egress_proxy`、`gate_relays_ollama_openai_compatible_chat_completion_verbatim` |
+| Responses-to-Chat 显式适配器 | 高（权限／计费副作用） | ✅ 非流式／chunked SSE／函数工具／refusal | ✅ 不可转换或类型错误字段出网前 400；首个畸形 SSE→502；截断流不伪造完成；取消传播；代理断路 502 | ✅ 有效 key／缺失 key／吊销 key | ✅ 代理恢复后重新 200 | `gate_converts_responses_requests_to_chat_completions_and_back`、`gate_preserves_non_streaming_chat_refusals`、`gate_converts_chunked_chat_sse_into_responses_events_incrementally`、`gate_converts_responses_function_tools_and_chat_tool_calls`、`gate_rejects_unconvertible_responses_fields_before_egress`、`gate_rejects_invalid_responses_state_fields_before_egress`、`gate_rejects_invalid_responses_option_types_before_egress`、`gate_returns_bad_gateway_before_committing_an_invalid_responses_stream`、`gate_never_completes_a_truncated_responses_stream`、`gate_authorizes_responses_requests_before_running_the_adapter`、`gate_fails_closed_and_recovers_responses_requests_with_the_egress_proxy` |
 | Anthropic 转发与 SSE | 高（计费副作用） | ✅ | ✅ 客户端取消传播 | ✅ 同鉴权行 | 不适用（同上） | `gate_streams_anthropic_sse_incrementally_and_propagates_client_cancel`、`gate_streams_ollama_openai_compatible_sse_to_completion` |
 | 强制 forward proxy 出站 | 高 | ✅ 转发测试断言 CONNECT | ✅ 不可达→502 无直连 | 不适用（服务身份来自环境） | 不适用（无状态变更） | `gate_maps_unreachable_egress_to_bad_gateway_without_direct_fallback` |
 | 可靠用量事件上报 | 中（外部副作用） | ✅ 原子落盘→QoS 1 投递，含 Provider 原生 token | ✅ broker 不可用仍服务；满盘丢新并计数 | 不适用（观测通道；数据面权限同鉴权行） | ✅ 重启重放保留 event_id，PUBACK 后删除 | `gate_publishes_idempotent_usage_events_for_relayed_requests`、`gate_replays_persisted_usage_after_restart_and_puback_removes_it`、`gate_drops_new_usage_when_the_outbox_is_full_but_keeps_serving` |
