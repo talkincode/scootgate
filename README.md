@@ -83,7 +83,7 @@ docker run --rm \
 
 ## 文档
 
-- [在线文档（mdBook）](https://scootship.github.io/scootgate/)：软件功能手册、
+- [在线文档（mdBook）](https://talkincode.github.io/scootgate/)：软件功能手册、
   客户端／控制面／MQTT／健康协议规范，以及 static／snapshot 完整部署场景；
   由 `main` 分支自动发布。
 

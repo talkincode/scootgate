@@ -7,7 +7,7 @@ ScootGate 使用 TOML 配置，并对所有结构启用未知字段拒绝。拼�
 
 - [Static 生产配置](../examples/static-production.toml)
 - [Snapshot 节点配置](../examples/snapshot-node.toml)
-- [带注释的仓库示例](https://github.com/scootship/scootgate/blob/main/scootgate.example.toml)
+- [带注释的仓库示例](https://github.com/talkincode/scootgate/blob/main/scootgate.example.toml)
 
 ## 顶层
 

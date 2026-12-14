@@ -11,8 +11,8 @@ create-missing = false
 
 [output.html]
 default-theme = "light"
-edit-url-template = "https://github.com/scootship/scootgate/edit/main/docs/{path}"
-git-repository-url = "https://github.com/scootship/scootgate"
+edit-url-template = "https://github.com/talkincode/scootgate/edit/main/docs/{path}"
+git-repository-url = "https://github.com/talkincode/scootgate"
 preferred-dark-theme = "ayu"
 site-url = "/scootgate/"
 

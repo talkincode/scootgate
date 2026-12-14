@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "A fail-closed AI API gateway with snapshot authorization and mandatory proxy egress"
 license = "MIT"
-repository = "https://github.com/scootship/scootgate"
+repository = "https://github.com/talkincode/scootgate"
 
 [dependencies]
 anyhow = "1"
